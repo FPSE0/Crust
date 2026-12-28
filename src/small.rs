@@ -79,6 +79,11 @@ fn videos(folder: &Path) -> Vec<(SystemTime, PathBuf)> {
     found
 }
 
+/// Where the Discord copy of a clip is, if there is one.
+pub fn copy_name(clip: &Path) -> PathBuf {
+    clip.with_file_name(format!("{}{MARK}.mp4", clip.file_stem().unwrap_or_default().to_string_lossy()))
+}
+
 /// Newest first, without the copies.
 pub fn clips(folder: &Path) -> Vec<PathBuf> {
     let mut found = videos(folder);

@@ -30,6 +30,7 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Game sound**, and your microphone if you want it
 - **Copy for Discord**: one key makes a copy of the last clip that is under 20 MB. Paste it into a chat with Ctrl+V.
 - **Sorted by game**, each in its own folder
+- **All your clips in one place**: watch, copy or delete them right in the app
 - **On and off with one key**, or by itself when a game opens and closes
 - **Stretched resolutions** fill the whole video, the way you see them
 

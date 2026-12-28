@@ -28,6 +28,8 @@ pub struct Config {
     /// Turns on when a game opens and off when it closes.
     pub auto_on_off: bool,
     pub output: PathBuf,
+    /// How big the settings window is. The window itself keeps it inside the screen.
+    pub window_size: (u32, u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +79,7 @@ fn defaults(base: &Path) -> Config {
         autostart: false,
         auto_on_off: false,
         output: base.join("Recordings"),
+        window_size: (620, 528),
     }
 }
 
@@ -91,7 +94,7 @@ fn to_text(c: &Config, base: &Path) -> String {
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
          replay_seconds = {}\nbitrate_mbps = {}\nfps = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nreplay_in = {}\nmic = {}\nmic_volume = {}\n\
-         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nstart_with_windows = {}\nauto_on_off = {}\noutput_folder = {}\n",
+         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nstart_with_windows = {}\nauto_on_off = {}\noutput_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
         c.fps,
@@ -106,7 +109,9 @@ fn to_text(c: &Config, base: &Path) -> String {
         c.discord_key.text,
         if c.autostart { "on" } else { "off" },
         if c.auto_on_off { "on" } else { "off" },
-        output.display()
+        output.display(),
+        c.window_size.0,
+        c.window_size.1
     )
 }
 
@@ -152,6 +157,11 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "start_with_windows" => c.autostart = switch()?,
             "auto_on_off" => c.auto_on_off = switch()?,
             "output_folder" if !value.is_empty() => c.output = base.join(value),
+            "settings_window_size" => {
+                // Not worth stopping the app for, so anything else means the normal size.
+                let size = value.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                c.window_size = size.unwrap_or(c.window_size);
+            }
             _ => return Err(format!("Unknown setting in config.txt: {line}")),
         }
     }
@@ -224,6 +234,7 @@ mod tests {
         c.mic_volume = 250;
         c.autostart = true;
         c.auto_on_off = true;
+        c.window_size = (900, 700);
         c.save_key = hotkey_from(6, 0x46).unwrap();
         c.on_off_key = hotkey_from(3, 0x4F).unwrap();
         c.discord_key = hotkey_from(3, 0x44).unwrap();
