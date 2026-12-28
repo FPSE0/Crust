@@ -31,7 +31,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 // Colours as 0xRRGGBB.
 const BACK: u32 = 0x111113;
 const SIDE: u32 = 0x0C0C0E;
-const LINE: u32 = 0x222226;
+/// Behind the rows that belong together.
+const GROUP: u32 = 0x18181B;
+const LINE: u32 = 0x25252A;
 const SELECTED: u32 = 0x1F1F23;
 const TEXT: u32 = 0xE8E8EA;
 const WHITE: u32 = 0xFFFFFF;
@@ -46,20 +48,24 @@ const ERROR: u32 = 0xFF7070;
 const WIDTH: i32 = 620;
 const HEIGHT: i32 = 528;
 /// The smallest size where everything still fits.
-const MIN: (i32, i32) = (580, 500);
+const MIN: (i32, i32) = (580, 528);
 const HEADER_HEIGHT: i32 = 56;
 const SIDE_WIDTH: i32 = 168;
 const LEFT: i32 = 192;
 /// Free space at the right side.
 const MARGIN: i32 = 20;
+/// Free space between the edge of a group and its rows.
+const INSET: i32 = 14;
 
-/// Every group: its name, its icon and where the lines between its rows are.
-const PAGES: [(&str, &str, &[i32]); 5] = [
-    ("Recording", "\u{E714}", &[132, 212, 256, 300, 344, 388]),
+/// Rows that belong together: their title, and where the first one starts and each one ends.
+type Group = (&'static str, &'static [i32]);
+/// Every page: its name, its icon and its groups.
+const PAGES: [(&str, &str, &[Group]); 5] = [
+    ("Recording", "\u{E714}", &[("Replay", &[84, 146]), ("Video", &[180, 258, 298, 338, 378, 418, 458])]),
     ("Clips", "\u{E8B2}", &[]),
-    ("Sound", "\u{E720}", &[108, 152, 196, 262, 306]),
-    ("Hotkeys", "\u{E765}", &[108, 152, 196]),
-    ("App", "\u{E713}", &[108, 152, 196]),
+    ("Sound", "\u{E720}", &[("Game", &[84, 124]), ("Microphone", &[158, 198, 238, 300, 340]), ("Crust", &[374, 436])]),
+    ("Hotkeys", "\u{E765}", &[("Clips", &[84, 124, 164, 204]), ("Crust", &[238, 278])]),
+    ("App", "\u{E713}", &[("Files", &[84, 124, 164]), ("Start", &[198, 238, 278])]),
 ];
 const RECORDING: usize = 0;
 const CLIPS: usize = 1;
@@ -73,7 +79,7 @@ const CARD: i32 = 170;
 const GAP: i32 = 14;
 const CAPTION: i32 = 48;
 /// Where the first row of clips starts.
-const CLIPS_TOP: i32 = 64;
+const CLIPS_TOP: i32 = 84;
 /// The size clips' pictures are made in.
 const PICTURE: (i32, i32) = (288, 162);
 /// How close to the edge the mouse resizes the window.
@@ -142,27 +148,27 @@ const ITEMS: [(Item, usize, [i32; 4]); 30] = [
     (Page(SOUND), ALL, [10, 140, 158, 176]),
     (Page(HOTKEYS), ALL, [10, 178, 158, 214]),
     (Page(APP), ALL, [10, 216, 158, 252]),
-    (Length, RECORDING, [191, 100, 601, 124]),
-    (Bitrate, RECORDING, [191, 182, 601, 206]),
-    (Quality, RECORDING, [440, 220, 600, 248]),
-    (Resolution, RECORDING, [440, 264, 600, 292]),
-    (Rate, RECORDING, [440, 308, 600, 336]),
-    (Stretch, RECORDING, [564, 352, 600, 380]),
-    (Hevc, RECORDING, [564, 396, 600, 424]),
-    (GameOnly, SOUND, [564, 72, 600, 100]),
-    (Mic, SOUND, [564, 116, 600, 144]),
-    (MicDevice, SOUND, [330, 160, 600, 188]),
-    (MicVolume, SOUND, [191, 232, 601, 256]),
-    (MicFile, SOUND, [564, 270, 600, 298]),
-    (OwnVolume, SOUND, [191, 342, 601, 366]),
-    (RecordKey, HOTKEYS, [440, 72, 600, 100]),
-    (SaveKey, HOTKEYS, [440, 116, 600, 144]),
-    (DiscordKey, HOTKEYS, [440, 160, 600, 188]),
-    (OnOffKey, HOTKEYS, [440, 204, 600, 232]),
-    (Browse, APP, [330, 72, 600, 100]),
-    (Storage, APP, [440, 116, 600, 144]),
-    (Startup, APP, [564, 160, 600, 188]),
-    (Auto, APP, [564, 204, 600, 232]),
+    (Length, RECORDING, [206, 118, 586, 142]),
+    (Bitrate, RECORDING, [206, 232, 586, 256]),
+    (Quality, RECORDING, [426, 264, 586, 292]),
+    (Resolution, RECORDING, [426, 304, 586, 332]),
+    (Rate, RECORDING, [426, 344, 586, 372]),
+    (Stretch, RECORDING, [550, 384, 586, 412]),
+    (Hevc, RECORDING, [550, 424, 586, 452]),
+    (GameOnly, SOUND, [550, 90, 586, 118]),
+    (Mic, SOUND, [550, 164, 586, 192]),
+    (MicDevice, SOUND, [316, 204, 586, 232]),
+    (MicVolume, SOUND, [206, 272, 586, 296]),
+    (MicFile, SOUND, [550, 306, 586, 334]),
+    (OwnVolume, SOUND, [206, 408, 586, 432]),
+    (RecordKey, HOTKEYS, [446, 90, 586, 118]),
+    (SaveKey, HOTKEYS, [446, 130, 586, 158]),
+    (DiscordKey, HOTKEYS, [446, 170, 586, 198]),
+    (OnOffKey, HOTKEYS, [446, 244, 586, 272]),
+    (Browse, APP, [316, 90, 586, 118]),
+    (Storage, APP, [426, 130, 586, 158]),
+    (Startup, APP, [550, 204, 586, 232]),
+    (Auto, APP, [550, 244, 586, 272]),
     (Folder, CLIPS, [470, 14, 560, 42]),
     (Save, ALL, [508, 476, 600, 508]),
     (Cancel, ALL, [420, 476, 500, 508]),
@@ -176,7 +182,7 @@ struct Layout {
     height: i32,
     /// How far the clips are scrolled down.
     scroll: i32,
-    /// Whether Save and Cancel are shown.
+    /// Whether there is something to show under the settings: Save and Cancel, or an error.
     footer: bool,
 }
 
@@ -234,10 +240,10 @@ impl Layout {
         (CLIPS_TOP + rows * (self.card_size().1 + GAP) - self.bottom()).max(0)
     }
 
-    /// The line a slider's knob moves along: left and right end.
+    /// Where the middle of a slider's knob can be: left and right end.
     fn track(self, item: Item) -> (i32, i32) {
         let [l, _, r, _] = self.area(item);
-        (l + 8, r - 8)
+        (l + 7, r - 7)
     }
 }
 
@@ -407,7 +413,8 @@ fn picture(clip: &Path, dpi: i32) -> Result<Picture> {
 fn make_fonts(dpi: i32) -> [HFONT; 5] {
     [(16, 600, "Segoe UI"), (14, 400, "Segoe UI"), (12, 400, "Segoe UI"), (18, 600, "Segoe UI"), (16, 400, "Segoe MDL2 Assets")].map(|(size, weight, face)| {
         let mut f = LOGFONTW { lfHeight: -size * dpi / 96, lfWeight: weight, ..Default::default() };
-        f.lfQuality = CLEARTYPE_QUALITY;
+        // ClearType gives thin icons coloured edges.
+        f.lfQuality = if face == "Segoe UI" { CLEARTYPE_QUALITY } else { ANTIALIASED_QUALITY };
         for (to, from) in f.lfFaceName.iter_mut().zip(face.encode_utf16()) {
             *to = from;
         }
@@ -428,7 +435,8 @@ struct Form {
     /// The group that is open.
     page: Cell<usize>,
     file: PathBuf,
-    original: Config,
+    /// What is saved now.
+    original: RefCell<Config>,
     draft: RefCell<Draft>,
     /// Shown in red at the bottom.
     error: RefCell<String>,
@@ -446,7 +454,7 @@ struct Form {
     /// Which clips have a Discord copy.
     copies: RefCell<Vec<bool>>,
     on_active: Box<dyn Fn(bool)>,
-    on_close: Box<dyn Fn(bool)>,
+    on_done: Box<dyn Fn(bool)>,
 }
 
 thread_local! {
@@ -458,12 +466,13 @@ fn form() -> Option<Rc<Form>> {
     FORM.with_borrow(|f| f.clone())
 }
 
-/// Shows the window. `on_active` tells whether the user is in it, and `on_close` whether new settings were saved.
+/// Shows the window. `on_active` tells whether the user is in it, and `on_done` is called with
+/// true when new settings were saved, and with false when the window closed.
 pub fn open(
     file: &Path,
     config: &Config,
     on_active: impl Fn(bool) + 'static,
-    on_close: impl Fn(bool) + 'static,
+    on_done: impl Fn(bool) + 'static,
 ) -> Result<()> {
     if let Some(f) = form() {
         let _ = unsafe { SetForegroundWindow(f.window) };
@@ -524,7 +533,7 @@ pub fn open(
             fonts: make_fonts(dpi),
             page: Cell::new(RECORDING),
             file: file.into(),
-            original: config.clone(),
+            original: RefCell::new(config.clone()),
             draft: RefCell::new(Draft::new(config)),
             error: RefCell::default(),
             focus: Cell::new(None),
@@ -536,12 +545,17 @@ pub fn open(
             deleting: Cell::new(None),
             copies: RefCell::new(Vec::new()),
             on_active: Box::new(on_active),
-            on_close: Box::new(on_close),
+            on_done: Box::new(on_done),
         })));
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
     }
     Ok(())
+}
+
+/// Whether the user is in the settings.
+pub fn is_active() -> bool {
+    form().is_some_and(|f| f.window == unsafe { GetForegroundWindow() })
 }
 
 fn color(rgb: u32) -> COLORREF {
@@ -677,27 +691,30 @@ impl Painter<'_> {
 
     fn name(&self, item: Item, name: &str, rgb: u32) {
         let [l, t, _, b] = self.at.area(item);
-        self.text(name, [LEFT, t, l - 4, b], PLAIN, rgb, DT_VCENTER | DT_SINGLELINE);
+        self.text(name, [LEFT + INSET, t, l - 4, b], PLAIN, rgb, DT_VCENTER | DT_SINGLELINE);
     }
 
     /// A name and value with a slider under them, and maybe a small note with its color in between.
     fn slider(&self, item: Item, name: &str, draft: &Draft, note: Option<(&str, u32)>) {
-        let [_, t, _, b] = self.at.area(item);
-        let right = self.at.right();
+        let [l, t, r, b] = self.at.area(item);
         let usable = item != MicVolume || draft.config.mic;
         let (rgb, accent, knob_rgb) = if usable { (TEXT, ACCENT, WHITE) } else { (DIM, TRACK, DIM) };
         let top = if note.is_some() { t - 42 } else { t - 24 };
-        self.text(name, [LEFT, top, right - 80, top + 20], PLAIN, rgb, DT_LEFT);
-        self.text(&draft.label(item), [right - 80, top, right, top + 20], PLAIN, rgb, DT_RIGHT);
+        self.text(name, [l, top, r - 80, top + 20], PLAIN, rgb, DT_LEFT);
+        self.text(&draft.label(item), [r - 80, top, r, top + 20], PLAIN, rgb, DT_RIGHT);
         if let Some((note, rgb)) = note {
-            self.text(note, [LEFT, top + 20, right, top + 38], SMALL, rgb, DT_SINGLELINE | DT_END_ELLIPSIS);
+            self.text(note, [l, top + 20, r, top + 38], SMALL, rgb, DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         let y = (t + b) / 2;
         let (left, right) = self.at.track(item);
         let knob = left + (draft.part(item) * (right - left) as f32) as i32;
-        self.fill([left, y - 1, right, y + 2], TRACK);
-        self.fill([left, y - 1, knob, y + 2], accent);
+        self.fill([l, y - 1, r, y + 2], TRACK);
+        self.fill([l, y - 1, knob, y + 2], accent);
         self.circle(knob, y, 7, knob_rgb);
+    }
+
+    fn group_title(&self, title: &str, top: i32) {
+        self.text(title, [LEFT + 2, top - 24, self.at.right(), top - 4], SMALL, DIM, DT_VCENTER | DT_SINGLELINE);
     }
 
     fn stepper(&self, item: Item, name: &str, draft: &Draft) {
@@ -720,15 +737,16 @@ impl Painter<'_> {
         self.circle(if on { r - 9 } else { l + 9 }, y, 6, if !usable { BACK } else if on { 0xFFFFFF } else { DIM });
     }
 
-    /// Orange values can be clicked to change them.
+    /// A folder or a hotkey, which can be clicked to change it.
     fn link(&self, item: Item, name: &str, value: &str) {
         self.name(item, name, TEXT);
         let listening = self.form.listening.get() == Some(item);
-        let (value, rgb) = if listening { ("Press the new keys", DIM) } else { (value, ACCENT) };
+        let (value, rgb) = if listening { ("Press the new keys", DIM) } else { (value, TEXT) };
         if item == Browse {
-            self.text(value, self.at.area(item), PLAIN, if self.hover(item) { WHITE } else { rgb }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+            self.text(value, self.at.area(item), PLAIN, if self.hover(item) { WHITE } else { ACCENT }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
         } else {
-            self.round(self.at.area(item), 6, if listening { ACCENT } else if self.hover(item) { DIM } else { TRACK }, false);
+            let [l, t, r, b] = self.at.area(item);
+            self.round([l, t + 1, r, b - 1], 6, if listening { ACCENT } else if self.hover(item) { DIM } else { TRACK }, false);
             self.text(value, self.at.area(item), PLAIN, rgb, CENTER);
         }
     }
@@ -805,6 +823,11 @@ impl Painter<'_> {
             self.text("\u{E8C8}", self.at.area(ForDiscord(n)), ICON, if copy { ACCENT } else { DIM }, CENTER);
             self.text("\u{E74D}", self.at.area(Delete(n)), ICON, if asking || delete { ERROR } else { DIM }, CENTER);
         }
+        match clips.len() {
+            0 => {}
+            1 => self.group_title("1 clip", CLIPS_TOP - self.at.scroll),
+            n => self.group_title(&format!("{n} clips"), CLIPS_TOP - self.at.scroll),
+        }
         // Clips scroll under the header and the buttons.
         self.fill([SIDE_WIDTH, 0, self.at.width + 1, HEADER_HEIGHT], BACK);
         self.fill([SIDE_WIDTH, self.at.bottom(), self.at.width + 1, self.at.height + 1], BACK);
@@ -850,8 +873,14 @@ impl Painter<'_> {
         let (x, rgb) = (self.at.area(Close)[0] + 13, if self.hover(Close) { WHITE } else { DIM });
         self.lines(&[(x, 23), (x + 10, 33)], rgb);
         self.lines(&[(x + 10, 23), (x, 33)], rgb);
-        for y in PAGES[page].2 {
-            self.fill([LEFT, *y, self.at.right(), y + 1], LINE);
+        let right = self.at.right();
+        for (name, rows) in PAGES[page].2 {
+            let (top, bottom) = (rows[0], rows[rows.len() - 1]);
+            self.group_title(name, top);
+            self.round([LEFT, top, right, bottom], 8, GROUP, true);
+            for y in &rows[1..rows.len() - 1] {
+                self.fill([LEFT + INSET, *y, right - INSET, y + 1], LINE);
+            }
         }
 
         let ram = draft.config.replay_seconds as u64 * draft.config.bitrate_mbps as u64 / 8;
@@ -879,10 +908,10 @@ impl Painter<'_> {
             SOUND => {
                 self.switch(GameOnly, "Game sound only", true, draft.config.game_only);
                 self.switch(Mic, "Record microphone", true, draft.config.mic);
-                self.stepper(MicDevice, "Microphone", &draft);
-                self.slider(MicVolume, "Microphone volume", &draft, None);
-                self.switch(MicFile, "Separate microphone file", draft.config.mic, draft.config.mic && draft.config.mic_file);
-                self.slider(OwnVolume, "Crust's own sounds", &draft, None);
+                self.stepper(MicDevice, "Input", &draft);
+                self.slider(MicVolume, "Volume", &draft, None);
+                self.switch(MicFile, "Separate file", draft.config.mic, draft.config.mic && draft.config.mic_file);
+                self.slider(OwnVolume, "Notification sounds", &draft, None);
             }
             HOTKEYS => {
                 self.link(RecordKey, "Start or stop recording", &draft.label(RecordKey));
@@ -899,7 +928,7 @@ impl Painter<'_> {
             _ => {}
         }
         if self.at.footer {
-            self.footer(&draft);
+            self.footer();
         }
         if let (true, Some(item)) = (self.form.keyboard.get(), self.form.focus.get()) {
             let [l, t, r, b] = self.at.area(item);
@@ -907,16 +936,17 @@ impl Painter<'_> {
         }
     }
 
-    fn footer(&self, draft: &Draft) {
+    fn footer(&self) {
         let error = self.form.error.borrow();
-        let (note, rgb) = if !error.is_empty() {
-            (error.as_str(), ERROR)
-        } else if draft.config != self.form.original {
-            ("Saving clears the current replay. A recording in progress ends, and its file is kept.", DIM)
+        let (note, rgb, top) = if !error.is_empty() {
+            (error.as_str(), ERROR, 60)
         } else {
-            ("", DIM)
+            ("Saving clears the replay so far and ends a recording. Its file is kept.", DIM, 52)
         };
-        self.text(note, [LEFT, self.at.height - 60, self.at.area(Cancel)[0] - 4, self.at.height - 10], SMALL, rgb, DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.text(note, [LEFT, self.at.height - top, self.at.area(Cancel)[0] - 4, self.at.height - 10], SMALL, rgb, DT_WORDBREAK | DT_END_ELLIPSIS);
+        if !self.form.changed() {
+            return;
+        }
         self.text("Cancel", self.at.area(Cancel), PLAIN, if self.hover(Cancel) { DIM } else { WHITE }, CENTER);
         self.round(self.at.area(Save), 7, if self.hover(Save) { 0xF58A50 } else { ACCENT }, true);
         self.text("Save", self.at.area(Save), PLAIN, WHITE, CENTER);
@@ -928,15 +958,19 @@ impl Form {
         // Rounded up, because sizes in pixels are rounded down.
         let unscaled = |n: i32| (n * 96 + self.dpi - 1) / self.dpi;
         let (width, height) = self.size.get();
-        // Clips have nothing to save, but changes on another page do.
-        let footer = self.page.get() != CLIPS || !self.error.borrow().is_empty() || self.draft.borrow().config != self.original;
+        let footer = self.changed() || !self.error.borrow().is_empty();
         Layout { width: unscaled(width), height: unscaled(height), scroll: self.scroll.get(), footer }
+    }
+
+    /// Whether there is something to save.
+    fn changed(&self) -> bool {
+        self.draft.borrow().config != *self.original.borrow()
     }
 
     /// The controls that can be used now.
     fn items(&self) -> Vec<(Item, [i32; 4])> {
         let (at, page) = (self.layout(), self.page.get());
-        let fixed = ITEMS.iter().filter(|(i, p, _)| (*p == page || *p == ALL) && (at.footer || !matches!(i, Save | Cancel)));
+        let fixed = ITEMS.iter().filter(|(i, p, _)| (*p == page || *p == ALL) && (self.changed() || !matches!(i, Save | Cancel)));
         let mut items: Vec<_> = fixed.map(|(i, ..)| (*i, at.area(*i))).collect();
         if page == CLIPS {
             for n in 0..self.clips.borrow().len() {
@@ -966,7 +1000,7 @@ impl Form {
     }
 
     fn look_for_clips(&self) {
-        self.clips.replace(crate::small::clips(&self.original.output));
+        self.clips.replace(crate::small::clips(&self.original.borrow().output));
         self.look_for_copies();
         // The list may have moved.
         self.deleting.set(None);
@@ -1136,7 +1170,7 @@ impl Form {
                 self.hover.set(None);
                 self.focus.set(None);
             }
-            Close | Cancel => self.close(false),
+            Close | Cancel => self.close(),
             Save => self.save(),
             Page(n) => {
                 self.page.set(n);
@@ -1159,8 +1193,9 @@ impl Form {
                 }
             }
             Folder => {
-                let _ = std::fs::create_dir_all(&self.original.output);
-                crate::open(&self.original.output);
+                let folder = self.original.borrow().output.clone();
+                let _ = std::fs::create_dir_all(&folder);
+                crate::open(&folder);
             }
             Browse => {
                 let current = self.draft.borrow().config.output.clone();
@@ -1184,7 +1219,7 @@ impl Form {
         }
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         match (vk, self.focus.get()) {
-            (VK_ESCAPE, _) => return self.close(false),
+            (VK_ESCAPE, _) => return self.close(),
             (VK_TAB, focus) => {
                 let items: Vec<_> = self.items().into_iter().map(|(i, _)| i).collect();
                 let count = items.len();
@@ -1270,19 +1305,29 @@ impl Form {
     fn save(&self) {
         let mut config = self.draft.borrow().config.clone();
         // Nothing changed, so there is no reason to clear the replay.
-        if config == self.original {
-            return self.close(false);
+        if !self.changed() {
+            return;
         }
         if let Some(size) = self.new_size(&config) {
             config.window_size = size;
         }
         match self.check(&config).and_then(|()| config::save(&self.file, &config)) {
-            Ok(()) => self.close(true),
-            Err(e) => {
-                *self.error.borrow_mut() = e;
-                self.redraw();
+            // The window stays open, so more can be changed.
+            Ok(()) => {
+                self.error.borrow_mut().clear();
+                self.draft.borrow_mut().config = config.clone();
+                self.original.replace(config);
+                // The button is gone now.
+                self.focus.set(None);
+                self.hover.set(None);
+                if self.page.get() == CLIPS {
+                    self.look_for_clips();
+                }
+                (self.on_done)(true);
             }
+            Err(e) => *self.error.borrow_mut() = e,
         }
+        self.redraw();
     }
 
     /// The size to remember, if it changed. Filling the screen is not remembered.
@@ -1292,9 +1337,9 @@ impl Form {
         (size != c.window_size && !unsafe { IsZoomed(self.window) }.as_bool()).then_some(size)
     }
 
-    fn close(&self, saved: bool) {
+    fn close(&self) {
         // Only the size, so everything else in the file stays as it was.
-        if let (false, Ok(mut c)) = (saved, config::load(&self.file, false)) {
+        if let Ok(mut c) = config::load(&self.file, false) {
             if let Some(size) = self.new_size(&c) {
                 c.window_size = size;
                 let _ = config::save(&self.file, &c);
@@ -1308,7 +1353,7 @@ impl Form {
             }
             GdiplusShutdown(self.gdi_plus);
         }
-        (self.on_close)(saved);
+        (self.on_done)(false);
     }
 }
 
@@ -1440,7 +1485,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             let header = point.1 < HEADER_HEIGHT && f.hit(point).is_none();
             return LRESULT(if header { HTCAPTION } else { HTCLIENT } as isize);
         }
-        WM_CLOSE => f.close(false),
+        WM_CLOSE => f.close(),
         _ => return default(),
     }
     LRESULT(0)
@@ -1586,7 +1631,7 @@ mod tests {
 
     #[test]
     fn controls_do_not_overlap() {
-        for (width, height) in [MIN, (WIDTH, HEIGHT), (751, 500), (1100, 900), (2560, 1400)] {
+        for (width, height) in [MIN, (WIDTH, HEIGHT), (751, 528), (1100, 900), (2560, 1400)] {
             let at = Layout { width, height, ..NORMAL };
             let mut items: Vec<_> = ITEMS.iter().map(|(i, p, _)| (*i, *p, at.area(*i))).collect();
             // The icons are on top of their own card, so the cards are checked apart.
@@ -1598,6 +1643,10 @@ mod tests {
                     let apart = page != page2 && (*page != ALL && *page2 != ALL || *page2 > ALL);
                     assert!(apart || r <= l2 || r2 <= l || b <= t2 || b2 <= t, "{a:?} overlaps {c:?} at {width}x{height}");
                 }
+            }
+            for (i, page, [l, t, r, b]) in items.iter().filter(|i| i.1 < ALL && i.0 != Folder) {
+                let inside = PAGES[*page].2.iter().any(|(_, rows)| rows.windows(2).any(|w| w[0] < *t && *b < w[1]));
+                assert!(inside && *l >= LEFT + INSET && *r <= at.right() - INSET, "{i:?} is not in a row");
             }
             // The last clip can be scrolled into view.
             let end = Layout { scroll: at.max_scroll(50), ..at };

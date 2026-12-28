@@ -43,7 +43,7 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 | Ctrl+F8 | Turn Crust on or off |
 | Ctrl+F7 | Copy the last clip for Discord |
 
-You can change all of them in the settings.
+You can change all of them in the settings. Click the Crust icon near the clock to open them, or right-click it for the menu.
 
 ## How light is it?
 

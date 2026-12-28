@@ -40,7 +40,8 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_NOTICE: u32 = WM_APP + 2;
-const WM_SETTINGS_CLOSED: u32 = WM_APP + 3;
+/// With 1 when new settings were saved, and 0 when the window closed.
+const WM_SETTINGS_DONE: u32 = WM_APP + 3;
 const WM_SETTINGS_ACTIVE: u32 = WM_APP + 4;
 
 // Shared by the hotkeys and the tray menu.
@@ -130,6 +131,8 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// The hidden window of the app. Another one takes its place when new settings were saved.
+    static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     /// Set when new settings were saved, to start again with them.
     static RESTART: Cell<bool> = const { Cell::new(false) };
     /// Set to start the app again, turned the other way.
@@ -361,20 +364,21 @@ fn register_hotkeys(window: Window, on: bool, config: &Config) {
     }
 }
 
-fn open_settings(window: HWND) {
+fn open_settings() {
     let config = APP.with_borrow(|a| {
         let a = a.as_ref().unwrap();
         a.config.clone()
     });
-    let active = move |active: bool| {
-        let _ = unsafe { PostMessageW(Some(window), WM_SETTINGS_ACTIVE, WPARAM(active as usize), LPARAM(0)) };
+    // The settings stay open after saving, when a new window has taken the place of the one that opened them.
+    let active = |active: bool| {
+        let _ = unsafe { PostMessageW(Some(WINDOW.get()), WM_SETTINGS_ACTIVE, WPARAM(active as usize), LPARAM(0)) };
     };
-    let closed = move |saved: bool| {
-        let _ = unsafe { PostMessageW(Some(window), WM_SETTINGS_CLOSED, WPARAM(saved as usize), LPARAM(0)) };
+    let done = |saved: bool| {
+        let _ = unsafe { PostMessageW(Some(WINDOW.get()), WM_SETTINGS_DONE, WPARAM(saved as usize), LPARAM(0)) };
     };
-    if let Err(e) = settings::open(&app_folder().join("config.txt"), &config, active, closed) {
+    if let Err(e) = settings::open(&app_folder().join("config.txt"), &config, active, done) {
         log(&format!("Settings window: {}", e.message()));
-        closed(false);
+        done(false);
     }
 }
 
@@ -429,7 +433,7 @@ fn command(window: HWND, id: usize) {
             let _ = std::fs::create_dir_all(&folder);
             open(&folder);
         }
-        SETTINGS => open_settings(window),
+        SETTINGS => open_settings(),
         SMALL => {
             let _ = start_again(&["small"]).map_err(|e| log(&format!("Discord copy: {e}")));
         }
@@ -453,7 +457,8 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
     match message {
         WM_HOTKEY => command(window, wparam.0),
         WM_COMMAND => command(window, wparam.0 & 0xFFFF),
-        WM_TRAY if matches!(lparam.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP) => command(window, menu_command(window)),
+        WM_TRAY if lparam.0 as u32 == WM_LBUTTONUP => command(window, SETTINGS),
+        WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP => command(window, menu_command(window)),
         // Once: about 20 MB is used only while the graphics driver and encoder start, so Windows can have it back.
         // Later it would push the replay itself out of memory.
         WM_TIMER if wparam.0 == TRIM => unsafe {
@@ -477,13 +482,13 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
                 }
             });
         }
-        WM_SETTINGS_CLOSED if wparam.0 != 0 => {
+        WM_SETTINGS_DONE if wparam.0 != 0 => {
             RESTART.set(true);
             let _ = unsafe { DestroyWindow(window) };
         }
         // Off while the user is in the settings, so the current keys can be pressed into its hotkey boxes.
         WM_SETTINGS_ACTIVE if wparam.0 != 0 => unregister_hotkeys(window),
-        WM_SETTINGS_ACTIVE | WM_SETTINGS_CLOSED => {
+        WM_SETTINGS_ACTIVE | WM_SETTINGS_DONE => {
             let (on, config) = APP.with_borrow(|a| a.as_ref().map(|a| (a.on, a.config.clone())).unwrap());
             register_hotkeys(Window(window), on, &config);
         }
@@ -537,6 +542,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         )
         .map_err(text)?;
         let window = Window(hwnd);
+        WINDOW.set(hwnd);
 
         let shared: Shared = Arc::new(Mutex::new(Buffer::new(config.replay_seconds, config.mic && config.mic_file)));
         let tray_size = GetSystemMetrics(SM_CXSMICON);
@@ -558,7 +564,10 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         app.tray(NIM_ADD, None);
         APP.set(Some(app));
 
-        register_hotkeys(window, on, &config);
+        // Otherwise it happens when the user leaves the settings.
+        if !settings::is_active() {
+            register_hotkeys(window, on, &config);
+        }
         if config.auto_on_off {
             SetTimer(Some(hwnd), 1, 3000, None);
         }
@@ -566,7 +575,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
             SetTimer(Some(hwnd), TRIM, 4000, None);
         }
         if show_settings {
-            open_settings(hwnd);
+            open_settings();
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -656,7 +665,7 @@ fn start() -> std::result::Result<(), String> {
                     return Ok(());
                 }
             }
-            return Err("Crust is already running. Click its icon near the clock to turn it on or off.".into());
+            return Err("Crust is already running. Right-click its icon near the clock to turn it on or off.".into());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         // The folder picker only works on this kind of thread.
