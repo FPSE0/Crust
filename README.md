@@ -21,7 +21,7 @@ Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language
 2. Open `Crust.exe`. The settings open, and Crust is on.
 3. Play, and press **Ctrl+F10** to save the last 60 seconds.
 
-Windows may say "Windows protected your PC", because Crust is new and not signed. If you trust it, click **More info**, then **Run anyway**. You can also read the code here and build it yourself.
+Windows may say "Windows protected your PC", because Crust is new and not signed. If you trust it, click **More info**, then **Run anyway**. You can also read the code here and [build it yourself](BUILDING.md).
 
 To remove Crust, turn off *Start with Windows* in the settings, quit it and delete the folder.
 
@@ -84,17 +84,6 @@ The CPU and FPS numbers are from a slightly older version. Your PC and game will
 - Discord copies are deleted after a day. The clips themselves are never deleted.
 
 Found a problem? Open an issue, and add your Windows version, your graphics card and the `log.txt` next to `Crust.exe`. It can contain folder names, so have a look at it first.
-
-## Build it yourself
-
-You need [Rust](https://rustup.rs). No Visual Studio, Windows SDK or MinGW.
-
-```
-rustup target add x86_64-pc-windows-gnullvm
-cargo build --release
-```
-
-The app is then `target\x86_64-pc-windows-gnullvm\release\crust.exe`. `cargo test` runs the tests, and `release.ps1` makes the zip.
 
 ## License
 
