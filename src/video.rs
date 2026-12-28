@@ -1,0 +1,407 @@
+use crate::buffer::{SECOND, Shared, VideoFormat};
+use crate::config::Config;
+use crate::encoder::{Encoder, Settings};
+use crate::now;
+use std::cell::RefCell;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use windows::Foundation::TimeSpan;
+use windows::Graphics::Capture::*;
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::System::WinRT::Direct3D11::*;
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::core::{Interface, Result, factory};
+
+pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(&str)) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+    let mut last_error = String::new();
+    while !stop.load(Ordering::Relaxed) {
+        // Ends normally when the display changes, then starts again with the new size.
+        if let Err(e) = session(shared, config, stop) {
+            let text = format!("{} ({:#010x})", e.message(), e.code().0);
+            if text != last_error {
+                report(&text);
+                last_error = text;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+fn primary_monitor() -> HMONITOR {
+    unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }
+}
+
+fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
+    unsafe {
+        let (device, context) = create_device()?;
+        let monitor = primary_monitor();
+        let item: GraphicsCaptureItem =
+            factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)?;
+        let size = item.Size()?;
+        // H.264 needs even sizes.
+        let (width, height) =
+            config.video_size.unwrap_or((size.Width as u32 & !1, size.Height as u32 & !1));
+        let (fps, bitrate) = (config.fps, config.bitrate_mbps * 1_000_000);
+
+        let winrt: IDirect3DDevice =
+            CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )?;
+        let capture = pool.CreateCaptureSession(&item)?;
+        // Hides the yellow border. Older Windows versions do not have this switch.
+        let _ = capture.SetIsBorderRequired(false);
+        if fps > 60 {
+            // Windows hands over at most about 60 pictures a second unless asked. Older versions can't be asked.
+            let _ = capture.SetMinUpdateInterval(TimeSpan { duration: SECOND / fps as i64 / 2 });
+        }
+        let _guard = CaptureGuard(&pool, &capture);
+
+        let mut converter = Converter::new(&device, &context, size.Width as u32, size.Height as u32, width, height, config.stretch)?;
+        let mut encoder = Encoder::new(&device, Settings { width, height, fps, bitrate, hevc: config.hevc })?;
+        let (encoder_hevc, bitrate) = (encoder.hevc, encoder.bitrate);
+        capture.StartCapture()?;
+
+        let timer = Timer::new()?;
+        let start = now();
+        let mut frame = 0i64;
+        // Kept until the next one arrives. It fills one of the two buffers, so Windows copies the screen
+        // once per video frame instead of twice, which leaves more of the GPU to the game.
+        let mut picture: Option<Direct3D11CaptureFrame> = None;
+        let mut have_format = false;
+
+        while !stop.load(Ordering::Relaxed) {
+            // If the PC fell behind, skip to the current frame instead of rushing through old ones.
+            frame = (frame + 1).max((now() - start) * fps as i64 / SECOND);
+            let pts = start + frame * SECOND / fps as i64;
+            timer.wait_until(pts)?;
+
+            for _ in 0..3 {
+                let Ok(f) = pool.TryGetNextFrame() else { break };
+                if f.ContentSize()? != size {
+                    return Ok(());
+                }
+                let access: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
+                converter.set_input(&access.GetInterface::<ID3D11Texture2D>()?)?;
+                if let Some(old) = picture.replace(f) {
+                    old.Close()?;
+                }
+            }
+
+            encoder.poll(|p| {
+                let mut buffer = shared.lock().unwrap();
+                if !have_format {
+                    let header = parameter_sets(&p.data, encoder_hevc);
+                    if !p.key || header.is_empty() {
+                        return;
+                    }
+                    buffer.set_format(VideoFormat { width, height, fps, bitrate, hevc: encoder_hevc, header });
+                    have_format = true;
+                }
+                buffer.push_video(p);
+            })?;
+
+            // A still screen is encoded again, so the video keeps a constant frame rate for editors.
+            if picture.is_some() {
+                // Windows hands over a picture taken right after the previous one was collected.
+                encoder.encode(&converter, pts - SECOND / fps as i64)?;
+            }
+
+            if frame % fps as i64 == 0 {
+                device.GetDeviceRemovedReason()?;
+                if primary_monitor() != monitor {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct CaptureGuard<'a>(&'a Direct3D11CaptureFramePool, &'a GraphicsCaptureSession);
+
+impl Drop for CaptureGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.1.Close();
+        let _ = self.0.Close();
+    }
+}
+
+pub fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    unsafe {
+        let (mut device, mut context) = (None, None);
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            // The driver's helper thread costs more CPU than this little work is worth.
+            D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
+                | D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+        let (device, context) = (device.unwrap(), context.unwrap());
+        // The encoder uses the device from its own threads.
+        let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        // The GPU priority stays normal: raising it cost the game FPS and saved no video frames.
+        Ok((device, context))
+    }
+}
+
+/// Scales the BGRA screen to the video size and makes the NV12 the encoder wants, on the GPU.
+pub struct Converter {
+    context: ID3D11VideoContext1,
+    device: ID3D11VideoDevice,
+    list: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    input: Option<ID3D11VideoProcessorInputView>,
+    /// Windows reuses a few textures, so their views are made once and kept.
+    inputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    outputs: RefCell<Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorOutputView)>>,
+}
+
+/// More textures than Windows should ever rotate through. Past this the old views are let go.
+const MAX_VIEWS: usize = 16;
+
+impl Converter {
+    fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        screen_width: u32,
+        screen_height: u32,
+        width: u32,
+        height: u32,
+        stretch: bool,
+    ) -> Result<Self> {
+        unsafe {
+            let video: ID3D11VideoDevice = device.cast()?;
+            let context: ID3D11VideoContext1 = context.cast()?;
+            let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
+            let list = video.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: rate,
+                InputWidth: screen_width,
+                InputHeight: screen_height,
+                OutputFrameRate: rate,
+                OutputWidth: width,
+                OutputHeight: height,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            })?;
+            let processor = video.CreateVideoProcessor(&list, 0)?;
+            context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            // The whole screen is scaled to fill the whole video, unless told where to go.
+            if !stretch {
+                let area = fit(screen_width, screen_height, width, height);
+                context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&area));
+                let black = D3D11_VIDEO_COLOR {
+                    Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } },
+                };
+                context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+            }
+            context.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            context.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            Ok(Converter { context, device: video, list, processor, input: None, inputs: Vec::new(), outputs: RefCell::default() })
+        }
+    }
+
+    fn set_input(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        if let Some((_, view)) = self.inputs.iter().find(|(t, _)| t == texture) {
+            self.input = Some(view.clone());
+            return Ok(());
+        }
+        let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut view = None;
+        unsafe { self.device.CreateVideoProcessorInputView(texture, &self.list, &desc, Some(&mut view))? };
+        if self.inputs.len() == MAX_VIEWS {
+            self.inputs.clear();
+        }
+        self.inputs.extend(view.clone().map(|v| (texture.clone(), v)));
+        self.input = view;
+        Ok(())
+    }
+
+    fn output(&self, texture: &ID3D11Texture2D, slice: u32) -> Result<ID3D11VideoProcessorOutputView> {
+        let mut outputs = self.outputs.borrow_mut();
+        if let Some((.., view)) = outputs.iter().find(|(t, s, _)| t == texture && *s == slice) {
+            return Ok(view.clone());
+        }
+        unsafe {
+            let mut desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            if slice > 0 {
+                desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+                desc.Anonymous.Texture2DArray =
+                    D3D11_TEX2D_ARRAY_VPOV { MipSlice: 0, FirstArraySlice: slice, ArraySize: 1 };
+            }
+            let mut output = None;
+            self.device.CreateVideoProcessorOutputView(texture, &self.list, &desc, Some(&mut output))?;
+            let output = output.unwrap();
+            if outputs.len() == MAX_VIEWS {
+                outputs.clear();
+            }
+            outputs.push((texture.clone(), slice, output.clone()));
+            Ok(output)
+        }
+    }
+
+    pub fn convert(&self, texture: &ID3D11Texture2D, slice: u32) -> Result<()> {
+        let output = self.output(texture, slice)?;
+        unsafe {
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: ManuallyDrop::new(self.input.clone()),
+                ..Default::default()
+            };
+            let result =
+                self.context.VideoProcessorBlt(&self.processor, &output, 0, std::slice::from_ref(&stream));
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            result
+        }
+    }
+}
+
+/// The largest centred area with the screen's shape. Even numbers, because colour is stored in 2x2 blocks.
+fn fit(screen_width: u32, screen_height: u32, width: u32, height: u32) -> RECT {
+    let w = (height * screen_width / screen_height).min(width) & !1;
+    let h = (width * screen_height / screen_width).min(height) & !1;
+    let (left, top) = (((width - w) / 2 & !1) as i32, ((height - h) / 2 & !1) as i32);
+    RECT { left, top, right: left + w as i32, bottom: top + h as i32 }
+}
+
+/// Copies the SPS and PPS units (and the VPS of HEVC) out of a frame.
+fn parameter_sets(data: &[u8], hevc: bool) -> Vec<u8> {
+    let starts: Vec<usize> = (0..data.len().saturating_sub(3)).filter(|&i| data[i..i + 3] == [0, 0, 1]).collect();
+    let mut header = Vec::new();
+    for (n, &start) in starts.iter().enumerate() {
+        let first = data[start + 3];
+        if if hevc { matches!(first >> 1 & 63, 32..=34) } else { matches!(first & 31, 7 | 8) } {
+            let mut end = starts.get(n + 1).copied().unwrap_or(data.len());
+            // The next start code may be the 4-byte form.
+            while end > start + 4 && data[end - 1] == 0 {
+                end -= 1;
+            }
+            header.push(0);
+            header.extend_from_slice(&data[start..end]);
+        }
+    }
+    header
+}
+
+/// Precise timer that does not raise the timer speed of the whole PC.
+struct Timer(HANDLE);
+
+impl Timer {
+    fn new() -> Result<Self> {
+        let access = TIMER_ALL_ACCESS.0;
+        unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, access).map(Timer) }
+    }
+
+    fn wait_until(&self, time: i64) -> Result<()> {
+        let left = time - now();
+        if left > 0 {
+            unsafe {
+                SetWaitableTimer(self.0, &-left, 0, None, None, false)?;
+                WaitForSingleObject(self.0, 1000);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    /// Closing an encoder that was still working crashed the app. Needs a graphics card, so run it with
+    /// `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn encoder_can_be_closed_while_busy() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            for round in 0..60 {
+                MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+                {
+                    let (device, context) = create_device().unwrap();
+                    let mut converter = Converter::new(&device, &context, 1280, 720, 1920, 1080, true).unwrap();
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: 1280,
+                        Height: 720,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                        ..Default::default()
+                    };
+                    let mut texture = None;
+                    device.CreateTexture2D(&desc, None, Some(&mut texture)).unwrap();
+                    converter.set_input(&texture.unwrap()).unwrap();
+                    let settings = Settings { width: 1920, height: 1080, fps: 60, bitrate: 20_000_000, hevc: round % 2 == 1 };
+                    let mut encoder = Encoder::new(&device, settings).unwrap();
+                    for i in 0..40 {
+                        encoder.poll(|_| {}).unwrap();
+                        encoder.encode(&converter, i * SECOND / 60).unwrap();
+                        // A different moment to close at every round.
+                        std::thread::sleep(Duration::from_micros(500 + round * 37));
+                    }
+                }
+                MFShutdown().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_the_shape_when_not_stretched() {
+        let area = |r: super::RECT| (r.left, r.top, r.right, r.bottom);
+        assert_eq!(area(fit(1568, 1080, 3840, 2160)), (352, 0, 3488, 2160)); // bars left and right
+        assert_eq!(area(fit(2560, 1080, 1920, 1080)), (0, 134, 1920, 944)); // bars above and below
+        assert_eq!(area(fit(1920, 1080, 1280, 720)), (0, 0, 1280, 720)); // same shape, no bars
+    }
+
+    #[test]
+    fn finds_sps_and_pps() {
+        let frame = [
+            0, 0, 0, 1, 9, 16, // access unit delimiter
+            0, 0, 0, 1, 0x67, 1, 2, // SPS
+            0, 0, 0, 1, 0x68, 3, // PPS
+            0, 0, 1, 0x65, 9, 9, // picture
+        ];
+        assert_eq!(parameter_sets(&frame, false), [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3]);
+        assert!(parameter_sets(&[0, 0, 1], false).is_empty());
+        let hevc = [0, 0, 0, 1, 0x40, 1, 5, 0, 0, 0, 1, 0x42, 1, 6, 0, 0, 0, 1, 0x44, 1, 7, 0, 0, 1, 0x26, 1, 9];
+        assert_eq!(parameter_sets(&hevc, true), hevc[..21]); // VPS, SPS and PPS, not the picture
+    }
+}

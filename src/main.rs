@@ -1,0 +1,695 @@
+#![windows_subsystem = "windows"]
+
+mod audio;
+mod buffer;
+mod config;
+mod drive;
+mod encoder;
+mod game;
+mod mp4;
+mod nvidia;
+mod scale;
+mod settings;
+mod small;
+mod sound;
+mod toast;
+mod video;
+
+use buffer::{Buffer, Shared};
+use config::Config;
+use game::Game;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread::JoinHandle;
+use windows::Win32::Foundation::*;
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, Result, w};
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_NOTICE: u32 = WM_APP + 2;
+const WM_SETTINGS_CLOSED: u32 = WM_APP + 3;
+const WM_SETTINGS_ACTIVE: u32 = WM_APP + 4;
+
+// Shared by the hotkeys and the tray menu.
+const SAVE: usize = 1;
+const RECORD: usize = 2;
+const FOLDER: usize = 3;
+const SETTINGS: usize = 4;
+const QUIT: usize = 5;
+const ON_OFF: usize = 6;
+const SMALL: usize = 7;
+/// The timer that gives back start-up memory.
+const TRIM: usize = 2;
+
+// In icon/app.res.
+const ICON_ON: usize = 3;
+const ICON_OFF: usize = 4;
+
+/// Current time in 100 ns units, on the same clock the sound device uses.
+pub fn now() -> i64 {
+    static FREQUENCY: OnceLock<i64> = OnceLock::new();
+    unsafe {
+        let frequency = *FREQUENCY.get_or_init(|| {
+            let mut f = 0;
+            let _ = QueryPerformanceFrequency(&mut f);
+            f
+        });
+        let mut ticks = 0;
+        let _ = QueryPerformanceCounter(&mut ticks);
+        (ticks as i128 * buffer::SECOND as i128 / frequency as i128) as i64
+    }
+}
+
+fn app_folder() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Into::into)).unwrap_or_default()
+}
+
+/// Appends to log.txt next to the app. Started fresh on every launch.
+pub fn log(text: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(app_folder().join("log.txt")) {
+        let _ = writeln!(f, "{text}");
+    }
+}
+
+/// A message for the user, sent from a worker thread to the window.
+struct Notice {
+    title: &'static str,
+    /// The saved files when `ok`, one per line.
+    text: String,
+    ok: bool,
+    recording_ended: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Window(HWND);
+// Only used with PostMessageW, which any thread may call.
+unsafe impl Send for Window {}
+
+impl Window {
+    fn notify(self, notice: Notice) {
+        log(&format!("{}: {}", notice.title, notice.text));
+        let raw = Box::into_raw(Box::new(notice));
+        unsafe {
+            if PostMessageW(Some(self.0), WM_NOTICE, WPARAM(0), LPARAM(raw as isize)).is_err() {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
+}
+
+struct App {
+    window: Window,
+    /// Off only shows the tray icon: nothing is captured, and only the hotkeys for on/off and Discord are taken.
+    on: bool,
+    config: Config,
+    shared: Shared,
+    recording: bool,
+    /// Files still being written. Quitting waits for them.
+    writers: Vec<JoinHandle<()>>,
+    /// Recording, on, off.
+    icons: [HICON; 3],
+    /// The game that was seen while on. When it closes, Crust turns off.
+    game: Option<Game>,
+    /// The process of a game the user turned Crust off in, so it stays off.
+    skip: u32,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Set when new settings were saved, to start again with them.
+    static RESTART: Cell<bool> = const { Cell::new(false) };
+    /// Set to start the app again, turned the other way.
+    static SWITCH: Cell<bool> = const { Cell::new(false) };
+    /// The next `App::skip`.
+    static SKIP: Cell<u32> = const { Cell::new(0) };
+}
+
+impl App {
+    fn write_in_background(&mut self, work: impl FnOnce(Window) + Send + 'static) {
+        self.writers.retain(|w| !w.is_finished());
+        let window = self.window;
+        self.writers.push(std::thread::spawn(move || {
+            start_com();
+            work(window);
+        }));
+    }
+
+    /// The game being played, also while the user is briefly in another window.
+    fn playing(&self) -> Option<Game> {
+        game::current().or(self.game.filter(Game::is_running))
+    }
+
+    /// The folder and the start of the name for a new file: sorted by game when there is one.
+    fn place(&self, kind: &str) -> (PathBuf, String) {
+        let folder = &self.config.output;
+        match self.playing().and_then(|g| g.name()) {
+            Some(name) if kind == "Replay" => (folder.join(&name), name),
+            Some(name) => (folder.join(&name), format!("{name} {}", kind.to_lowercase())),
+            None => (folder.clone(), kind.into()),
+        }
+    }
+
+    /// Answers the key at once. The clip is safe from here on, but writing it can take seconds.
+    fn saving(&self, text: &'static str) {
+        std::thread::spawn(|| sound::play(sound::SAVED));
+        toast::show(text, ICON_ON, None);
+    }
+
+    fn save_replay(&mut self) {
+        let Some(snapshot) = self.shared.lock().unwrap().snapshot() else {
+            self.window.notify(Notice {
+                title: "Replay not saved",
+                text: "Nothing captured yet".into(),
+                ok: false,
+                recording_ended: false,
+            });
+            return;
+        };
+        self.saving("Saving replay");
+        let (folder, kind) = self.place("Replay");
+        self.write_in_background(move |window| {
+            // Low priority, so writing the file does not disturb the game.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            window.notify(match mp4::save_replay(&folder, &kind, snapshot) {
+                Ok(p) => Notice { title: "Replay saved", text: p.display().to_string(), ok: true, recording_ended: false },
+                Err(text) => Notice { title: "Replay not saved", text, ok: false, recording_ended: false },
+            });
+        });
+    }
+
+    fn toggle_recording(&mut self) {
+        if self.recording {
+            self.recording = false;
+            self.shared.lock().unwrap().stop_recording();
+            self.saving("Saving recording");
+        } else {
+            self.recording = true;
+            let (sender, events) = mpsc::channel();
+            self.shared.lock().unwrap().start_recording(sender);
+            let (folder, kind) = self.place("Recording");
+            self.write_in_background(move |window| {
+                window.notify(match mp4::record(&folder, &kind, events) {
+                    Ok(files) => {
+                        let names: Vec<_> = files.iter().map(|p| p.display().to_string()).collect();
+                        Notice {
+                            title: "Recording saved",
+                            text: names.join("\n"),
+                            ok: !files.is_empty(),
+                            recording_ended: false,
+                        }
+                    }
+                    Err(text) => Notice { title: "Recording stopped", text, ok: false, recording_ended: true },
+                });
+            });
+        }
+        self.tray(NIM_MODIFY, None);
+    }
+
+    fn finish_files(&mut self) {
+        self.recording = false;
+        self.shared.lock().unwrap().stop_recording();
+        for w in self.writers.drain(..) {
+            let _ = w.join();
+        }
+    }
+
+    fn tray(&self, action: NOTIFY_ICON_MESSAGE, notice: Option<&Notice>) {
+        fn copy(text: &str, to: &mut [u16]) {
+            let room = to.len() - 1;
+            for (slot, c) in to[..room].iter_mut().zip(text.encode_utf16()) {
+                *slot = c;
+            }
+        }
+        let (icon, tip) = match (self.on, self.recording) {
+            (false, _) => (2, "Crust: off"),
+            (true, true) => (0, "Crust: recording"),
+            (true, false) => (1, "Crust: on"),
+        };
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.window.0,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: self.icons[icon],
+            ..Default::default()
+        };
+        copy(tip, &mut data.szTip);
+        if let Some(n) = notice {
+            data.uFlags |= NIF_INFO;
+            data.dwInfoFlags = NIIF_NOSOUND | if n.ok { NIIF_INFO } else { NIIF_ERROR };
+            copy(n.title, &mut data.szInfoTitle);
+            copy(&n.text, &mut data.szInfo);
+        }
+        let _ = unsafe { Shell_NotifyIconW(action, &data) };
+    }
+
+    fn show(&mut self, n: Notice) {
+        if n.recording_ended {
+            self.recording = false;
+            self.shared.lock().unwrap().stop_recording();
+        }
+        // Some games hide everything on top of them, so there is a sound too. `saving` played the one for a clip.
+        if !n.ok {
+            std::thread::spawn(|| sound::play(sound::PROBLEM));
+        }
+        let clip = n.ok.then(|| PathBuf::from(n.text.lines().next().unwrap_or_default()));
+        toast::show(n.title, ICON_ON, clip);
+        // Windows keeps its own notification, so a problem can be read after the game.
+        self.tray(NIM_MODIFY, (!n.ok).then_some(&n));
+    }
+}
+
+/// An icon from `icon/app.res`.
+pub fn load_icon(id: usize, size: i32) -> Result<HICON> {
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let icon = LoadImageW(Some(instance), PCWSTR(id as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)?;
+        Ok(HICON(icon.0))
+    }
+}
+
+fn start_com() {
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+}
+
+fn open(target: &std::path::Path) {
+    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
+}
+
+fn menu_command(window: HWND) -> usize {
+    let (on, recording, save_key, record_key, on_off_key, discord_key) = APP.with_borrow(|a| {
+        let a = a.as_ref().unwrap();
+        let c = &a.config;
+        (a.on, a.recording, c.save_key.text.clone(), c.record_key.text.clone(), c.on_off_key.text.clone(), c.discord_key.text.clone())
+    });
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        let add = |id: usize, text: String| {
+            let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(text));
+        };
+        add(ON_OFF, format!("Turn {}\t{on_off_key}", if on { "off" } else { "on" }));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        if on {
+            add(SAVE, format!("Save replay\t{save_key}"));
+            add(RECORD, format!("{} recording\t{record_key}", if recording { "Stop" } else { "Start" }));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
+        add(SMALL, format!("Copy last clip for Discord\t{discord_key}"));
+        add(FOLDER, "Open recordings folder".into());
+        add(SETTINGS, "Settings".into());
+        add(QUIT, "Quit".into());
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        // Without this the menu does not close when clicking elsewhere.
+        let _ = SetForegroundWindow(window);
+        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, window, None);
+        let _ = DestroyMenu(menu);
+        id.0 as usize
+    }
+}
+
+/// Installed memory in MB.
+pub fn total_memory() -> u64 {
+    let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let _ = unsafe { GlobalMemoryStatusEx(&mut memory) };
+    memory.ullTotalPhys >> 20
+}
+
+/// Encoding 1080p at 60 FPS takes a chip next to no CPU, even in a cheap laptop, but without one it takes a lot.
+fn has_no_chip() -> bool {
+    encoder::available(true, false).is_ok_and(|e| e.is_empty())
+}
+
+fn unregister_hotkeys(window: HWND) {
+    for id in [SAVE, RECORD, ON_OFF, SMALL] {
+        let _ = unsafe { UnregisterHotKey(Some(window), id as i32) };
+    }
+}
+
+fn register_hotkeys(window: Window, on: bool, config: &Config) {
+    unregister_hotkeys(window.0);
+    let keys = [(ON_OFF, &config.on_off_key), (SMALL, &config.discord_key), (SAVE, &config.save_key), (RECORD, &config.record_key)];
+    for (id, key) in keys.into_iter().take(if on { 4 } else { 2 }) {
+        let modifiers = HOT_KEY_MODIFIERS(key.modifiers) | MOD_NOREPEAT;
+        if unsafe { RegisterHotKey(Some(window.0), id as i32, modifiers, key.vk) }.is_err() {
+            window.notify(Notice {
+                title: "Hotkey not available",
+                text: format!("{} is used by another app. Pick another in Settings.", key.text),
+                ok: false,
+                recording_ended: false,
+            });
+        }
+    }
+}
+
+fn open_settings(window: HWND) {
+    let config = APP.with_borrow(|a| {
+        let a = a.as_ref().unwrap();
+        a.config.clone()
+    });
+    let active = move |active: bool| {
+        let _ = unsafe { PostMessageW(Some(window), WM_SETTINGS_ACTIVE, WPARAM(active as usize), LPARAM(0)) };
+    };
+    let closed = move |saved: bool| {
+        let _ = unsafe { PostMessageW(Some(window), WM_SETTINGS_CLOSED, WPARAM(saved as usize), LPARAM(0)) };
+    };
+    if let Err(e) = settings::open(&app_folder().join("config.txt"), &config, active, closed) {
+        log(&format!("Settings window: {}", e.message()));
+        closed(false);
+    }
+}
+
+/// Starts another process of this app.
+fn start_again(arguments: &[&str]) -> std::result::Result<(), String> {
+    let app = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(app).args(arguments).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Turns on when a game is in front, and off after it closed. Runs every few seconds.
+fn watch(window: HWND) {
+    let found = game::current();
+    let switch = APP.with_borrow_mut(|a| {
+        let Some(a) = a else { return false };
+        match found {
+            Some(g) if a.on => {
+                a.game = Some(g);
+                false
+            }
+            Some(g) => g.process != a.skip,
+            None => a.game.take_if(|g| !g.is_running()).is_some(),
+        }
+    });
+    if switch {
+        command(window, ON_OFF);
+    }
+}
+
+/// Written on every start, so it is still right after the app was moved.
+fn set_autostart(on: bool) {
+    let (key, name) = (w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"), w!("Crust"));
+    unsafe {
+        if !on {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name);
+        } else if let Ok(app) = std::env::current_exe() {
+            let command = HSTRING::from(format!("\"{}\" off", app.display()));
+            let bytes = (command.len() + 1) as u32 * 2;
+            if RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ.0, Some(command.as_ptr() as _), bytes).is_err() {
+                log("Could not set Start with Windows");
+            }
+        }
+    }
+}
+
+fn command(window: HWND, id: usize) {
+    // Opening a file can deliver other messages to this window, so APP must not be borrowed then.
+    match id {
+        SAVE => APP.with_borrow_mut(|a| a.as_mut().unwrap().save_replay()),
+        RECORD => APP.with_borrow_mut(|a| a.as_mut().unwrap().toggle_recording()),
+        FOLDER => {
+            let folder = APP.with_borrow(|a| a.as_ref().unwrap().config.output.clone());
+            let _ = std::fs::create_dir_all(&folder);
+            open(&folder);
+        }
+        SETTINGS => open_settings(window),
+        SMALL => {
+            let _ = start_again(&["small"]).map_err(|e| log(&format!("Discord copy: {e}")));
+        }
+        ON_OFF => {
+            // Turned off during a game: stay off until the next one.
+            let playing = APP.with_borrow(|a| a.as_ref().filter(|a| a.on).and_then(App::playing));
+            SKIP.set(playing.map_or(0, |g| g.process));
+            SWITCH.set(true);
+            let _ = unsafe { DestroyWindow(window) };
+        }
+        QUIT => unsafe {
+            let _ = DestroyWindow(window);
+        },
+        _ => {}
+    }
+}
+
+extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+    let taskbar_created = *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    match message {
+        WM_HOTKEY => command(window, wparam.0),
+        WM_COMMAND => command(window, wparam.0 & 0xFFFF),
+        WM_TRAY if matches!(lparam.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP) => command(window, menu_command(window)),
+        // Once: about 20 MB is used only while the graphics driver and encoder start, so Windows can have it back.
+        // Later it would push the replay itself out of memory.
+        WM_TIMER if wparam.0 == TRIM => unsafe {
+            let _ = KillTimer(Some(window), TRIM);
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        },
+        WM_TIMER => watch(window),
+        WM_NOTICE => {
+            let notice = unsafe { Box::from_raw(lparam.0 as *mut Notice) };
+            APP.with_borrow_mut(|a| {
+                if let Some(a) = a {
+                    a.show(*notice);
+                }
+            });
+        }
+        // Windows is shutting down: finish the video file first, or it would be unreadable.
+        WM_ENDSESSION if wparam.0 != 0 => {
+            APP.with_borrow_mut(|a| {
+                if let Some(a) = a {
+                    a.finish_files();
+                }
+            });
+        }
+        WM_SETTINGS_CLOSED if wparam.0 != 0 => {
+            RESTART.set(true);
+            let _ = unsafe { DestroyWindow(window) };
+        }
+        // Off while the user is in the settings, so the current keys can be pressed into its hotkey boxes.
+        WM_SETTINGS_ACTIVE if wparam.0 != 0 => unregister_hotkeys(window),
+        WM_SETTINGS_ACTIVE | WM_SETTINGS_CLOSED => {
+            let (on, config) = APP.with_borrow(|a| a.as_ref().map(|a| (a.on, a.config.clone())).unwrap());
+            register_hotkeys(Window(window), on, &config);
+        }
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        // Explorer restarted, so the tray icon has to be added again.
+        m if m == taskbar_created => APP.with_borrow(|a| {
+            if let Some(a) = a {
+                a.tray(NIM_ADD, None);
+            }
+        }),
+        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+    LRESULT(0)
+}
+
+/// Runs until the user quits, turns it on or off, or saves new settings.
+fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), String> {
+    let text = |e: windows::core::Error| e.message().to_string();
+    unsafe {
+        if on {
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(text)?;
+        }
+        let config = config::load(&app_folder().join("config.txt"), on && has_no_chip())?;
+        set_autostart(config.autostart);
+        // On its own, because a sleeping drive takes seconds to wake up.
+        let folder = config.output.clone();
+        std::thread::spawn(move || small::clean_up(&folder));
+
+        let instance: HINSTANCE = GetModuleHandleW(None).map_err(text)?.into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(on_message),
+            hInstance: instance,
+            lpszClassName: w!("Crust"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        // Never shown. It only receives hotkeys and tray clicks.
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class.lpszClassName,
+            w!("Crust"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .map_err(text)?;
+        let window = Window(hwnd);
+
+        let shared: Shared = Arc::new(Mutex::new(Buffer::new(config.replay_seconds)));
+        let tray_size = GetSystemMetrics(SM_CXSMICON);
+        let app = App {
+            window,
+            on,
+            config: config.clone(),
+            shared: shared.clone(),
+            recording: false,
+            writers: Vec::new(),
+            icons: [
+                load_icon(2, tray_size).map_err(text)?,
+                load_icon(ICON_ON, tray_size).map_err(text)?,
+                load_icon(ICON_OFF, tray_size).map_err(text)?,
+            ],
+            game: game::current().filter(|_| on && config.auto_on_off),
+            skip,
+        };
+        app.tray(NIM_ADD, None);
+        APP.set(Some(app));
+
+        register_hotkeys(window, on, &config);
+        if config.auto_on_off {
+            SetTimer(Some(hwnd), 1, 3000, None);
+        }
+        if on {
+            SetTimer(Some(hwnd), TRIM, 4000, None);
+        }
+        if show_settings {
+            open_settings(hwnd);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        if on {
+            let mic = config.mic.then_some(config.mic_volume);
+            if config.drive {
+                let (shared, stop, folder) = (shared.clone(), stop.clone(), config.output.clone());
+                workers.push(std::thread::spawn(move || {
+                    drive::run(&shared, &folder, &stop, |e| {
+                        window.notify(Notice {
+                            title: "Cannot keep the replay on the drive",
+                            text: e.into(),
+                            ok: false,
+                            recording_ended: false,
+                        })
+                    });
+                }));
+            }
+            workers.push(std::thread::spawn({
+                let (shared, stop) = (shared.clone(), stop.clone());
+                move || {
+                    start_com();
+                    video::run(&shared, &config, &stop, |e| {
+                        window.notify(Notice {
+                            title: "Screen capture problem",
+                            text: e.into(),
+                            ok: false,
+                            recording_ended: false,
+                        })
+                    });
+                }
+            }));
+            workers.push(std::thread::spawn({
+                let stop = stop.clone();
+                move || {
+                    start_com();
+                    audio::run(&shared, mic, &stop, |e| {
+                        window.notify(Notice {
+                            title: "Microphone problem",
+                            text: e.into(),
+                            ok: false,
+                            recording_ended: false,
+                        })
+                    });
+                }
+            }));
+        }
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+
+        if let Some(mut app) = APP.take() {
+            app.tray(NIM_DELETE, None);
+            app.finish_files();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            let _ = w.join();
+        }
+        if on {
+            let _ = MFShutdown();
+        }
+    }
+    Ok(())
+}
+
+fn start() -> std::result::Result<(), String> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().is_some_and(|a| a == "small") {
+        small::run(&config::load(&app_folder().join("config.txt"), false)?.output, arguments.get(1).map(Into::into));
+        return Ok(());
+    }
+    let on = arguments.first().is_none_or(|a| a != "off");
+    let skip = arguments.get(1).and_then(|a| a.parse().ok()).unwrap_or(0);
+    let single = unsafe {
+        let single = CreateMutexW(None, false, w!("cRustSingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Opened again: the running one shows its settings.
+            if let Ok(running) = FindWindowW(w!("Crust"), None) {
+                let mut process = 0;
+                GetWindowThreadProcessId(running, Some(&mut process));
+                let _ = AllowSetForegroundWindow(process);
+                if PostMessageW(Some(running), WM_COMMAND, WPARAM(SETTINGS), LPARAM(0)).is_ok() {
+                    return Ok(());
+                }
+            }
+            return Err("Crust is already running. Click its icon near the clock to turn it on or off.".into());
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        // The folder picker only works on this kind of thread.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        single
+    };
+    let _ = std::fs::remove_file(app_folder().join("log.txt"));
+    // Opened by the user, not turned on or off by the process before this one, which tells it by itself.
+    let mut opened = arguments.is_empty();
+    if opened {
+        toast::show("Crust is on", ICON_ON, None);
+    }
+    loop {
+        run(on, std::mem::take(&mut opened), skip)?;
+        if SWITCH.take() {
+            // A new process, because the video and graphics code stays in memory until this one ends.
+            if let Ok(single) = single {
+                let _ = unsafe { CloseHandle(single) };
+            }
+            start_again(&[if on { "off" } else { "on" }, &SKIP.get().to_string()])?;
+            let toast = if on { toast::show("Crust is off", ICON_OFF, None) } else { toast::show("Crust is on", ICON_ON, None) };
+            sound::play(if on { sound::OFF } else { sound::ON });
+            let _ = toast.join();
+            return Ok(());
+        }
+        if !RESTART.take() {
+            return Ok(());
+        }
+    }
+}
+
+fn main() {
+    if let Err(e) = start() {
+        log(&e);
+        let text = HSTRING::from(e);
+        unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Crust"), MB_ICONERROR) };
+    }
+}

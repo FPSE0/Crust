@@ -1,0 +1,76 @@
+<img src="icon/logo.png" width="96" alt="Crust logo">
+
+# Crust
+
+A very light instant replay and gameplay recorder for Windows, written in Rust.
+
+Press a key and the last minute of your game is saved. One small file, no account, no ads, no watermark, and no code that goes online.
+
+![The settings window](docs/settings.png)
+
+## Download
+
+1. Get the zip from the [latest release](../../releases/latest) and unpack it to a folder you like, not Program Files.
+2. Open `Crust.exe`. The settings open, and Crust is on.
+3. Play, and press **Ctrl+F10** to save the last 60 seconds.
+
+Windows may say "Windows protected your PC", because Crust is new and not signed. If you trust it, click **More info**, then **Run anyway**. You can also read the code here and build it yourself.
+
+To remove Crust, turn off *Start with Windows* in the settings, quit it and delete the folder.
+
+## What it does
+
+- **Instant replay** of the last 5 seconds to 20 minutes, kept in RAM or on your drive
+- **Recording** for as long as you like
+- **Up to 4K and 144 FPS**, if your graphics card can keep up
+- **Game sound**, and your microphone if you want it
+- **Copy for Discord**: one key makes a copy of the last clip that is under 20 MB. Paste it into a chat with Ctrl+V.
+- **Sorted by game**, each in its own folder
+- **On and off with one key**, or by itself when a game opens and closes
+- **Stretched resolutions** fill the whole video, the way you see them
+
+| Key | |
+|---|---|
+| Ctrl+F10 | Save the replay |
+| Ctrl+F9 | Start or stop recording |
+| Ctrl+F8 | Turn Crust on or off |
+| Ctrl+F7 | Copy the last clip for Discord |
+
+You can change all of them in the settings.
+
+## How light is it?
+
+Measured in VALORANT on one PC (Ryzen 7 5800X, RTX 2060 Super, 1440p 60 FPS video, 60 second replay in RAM):
+
+| | |
+|---|---|
+| RAM in use | 259 MB, nearly all of it the replay itself |
+| CPU | 0.14% |
+| FPS lost | 2.6% facing a wall, 8.8% in a busier view |
+
+The CPU and FPS numbers are from a slightly older version. Your PC and game will give different ones.
+
+## Good to know
+
+- Needs 64-bit Windows 10 (version 2004 or newer) or 11. So far it has only been tested on Windows 11.
+- It uses the video encoder of your graphics card through Windows, so NVIDIA, AMD and Intel should all work. Only NVIDIA has been tested.
+- The sharpest Discord copy (1080p 60 FPS) needs an NVIDIA card with B-frames for HEVC. Others get 1080p 30 FPS or 720p.
+- Clips longer than about 6 minutes do not fit into a Discord copy.
+- Discord copies are deleted after a day. The clips themselves are never deleted.
+
+Found a problem? Open an issue, and add your Windows version, your graphics card and the `log.txt` next to `Crust.exe`. It can contain folder names, so have a look at it first.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs). No Visual Studio, Windows SDK or MinGW.
+
+```
+rustup target add x86_64-pc-windows-gnullvm
+cargo build --release
+```
+
+The app is then `target\x86_64-pc-windows-gnullvm\release\crust.exe`. `cargo test` runs the tests, and `release.ps1` makes the zip.
+
+## License
+
+[MIT](LICENSE). See also the [third-party notices](THIRD-PARTY.md).
