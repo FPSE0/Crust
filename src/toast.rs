@@ -40,12 +40,22 @@ const IN: f32 = 0.30;
 const HOLD: f32 = 1.70;
 /// Time enough to click it.
 const HOLD_CLICKABLE: f32 = 4.0;
+/// Shown once a day at most, so it stays a bit longer.
+const HOLD_UPDATE: f32 = 8.0;
 const OUT: f32 = 0.25;
 
-/// Shows it on its own thread. What comes after a `|` in the text is dimmed. `icon` is a number from `icon/app.res`. A click shows the clip in its folder.
-pub fn show(text: &'static str, icon: usize, clip: Option<PathBuf>) -> JoinHandle<()> {
+/// What a click on it does.
+pub enum Click {
+    /// Shows this file in its folder.
+    Clip(PathBuf),
+    /// Opens the settings where the new version can be installed.
+    Update,
+}
+
+/// Shows it on its own thread. What comes after a `|` in the text is dimmed. `icon` is a number from `icon/app.res`.
+pub fn show(text: &'static str, icon: usize, click: Option<Click>) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        if let Err(e) = unsafe { run(text, icon, clip) } {
+        if let Err(e) = unsafe { run(text, icon, click) } {
             crate::log(&format!("Notification: {}", e.message()));
         }
     })
@@ -68,7 +78,7 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-unsafe fn run(text: &str, icon: usize, clip: Option<PathBuf>) -> Result<()> {
+unsafe fn run(text: &str, icon: usize, click: Option<Click>) -> Result<()> {
     unsafe {
         let mut gdi_plus = 0;
         let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
@@ -76,7 +86,7 @@ unsafe fn run(text: &str, icon: usize, clip: Option<PathBuf>) -> Result<()> {
         let dc = CreateCompatibleDC(None);
         let result = draw(dc, text, icon).and_then(|(bitmap, size)| {
             let old = SelectObject(dc, bitmap.into());
-            let result = animate(dc, size, clip);
+            let result = animate(dc, size, click);
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
             result
@@ -201,7 +211,7 @@ unsafe fn draw(dc: HDC, text: &str, icon: usize) -> Result<(HBITMAP, SIZE)> {
         Ok((bitmap, size))
     }
 }
-unsafe fn animate(dc: HDC, size: SIZE, clip: Option<PathBuf>) -> Result<()> {
+unsafe fn animate(dc: HDC, size: SIZE, click: Option<Click>) -> Result<()> {
     unsafe {
         let class = w!("CrustNotification");
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -217,11 +227,15 @@ unsafe fn animate(dc: HDC, size: SIZE, clip: Option<PathBuf>) -> Result<()> {
         // It never takes the keyboard away from the game.
         let mut style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         // Clicks go through it to a game, so shooting can't open a folder.
-        let clip = clip.filter(|_| crate::game::current().is_none());
-        if clip.is_none() {
+        let click = click.filter(|_| crate::game::current().is_none());
+        if click.is_none() {
             style |= WS_EX_TRANSPARENT;
         }
-        let hold = if clip.is_some() { HOLD_CLICKABLE } else { HOLD };
+        let hold = match click {
+            Some(Click::Clip(_)) => HOLD_CLICKABLE,
+            Some(Click::Update) => HOLD_UPDATE,
+            None => HOLD,
+        };
         let window = CreateWindowExW(style, class, w!("Crust"), WS_POPUP, 0, 0, size.cx, size.cy, None, None, Some(instance), None)?;
 
         // Seen on the monitor, but not in clips. Windows before 10 version 2004 can't, and then it is in them.
@@ -238,8 +252,13 @@ unsafe fn animate(dc: HDC, size: SIZE, clip: Option<PathBuf>) -> Result<()> {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&message);
-                if let (WM_LBUTTONUP, Some(clip)) = (message.message, &clip) {
-                    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", clip.display())).spawn();
+                if let (WM_LBUTTONUP, Some(click)) = (message.message, &click) {
+                    match click {
+                        Click::Clip(clip) => {
+                            let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", clip.display())).spawn();
+                        }
+                        Click::Update => crate::open_update(),
+                    }
                     let _ = DestroyWindow(window);
                 }
             }

@@ -12,4 +12,6 @@ New-Item -ItemType Directory -Force $folder | Out-Null
 Copy-Item target\x86_64-pc-windows-gnullvm\release\crust.exe "$folder\Crust.exe"
 Copy-Item LICENSE, THIRD-PARTY.md $folder
 Compress-Archive $folder "dist\Crust-$version.zip" -Force
-Get-FileHash "dist\Crust-$version.zip" | Select-Object Hash, Path
+# Put both in the release. The Update button in the settings downloads the app itself.
+Copy-Item "$folder\Crust.exe" dist\Crust.exe
+Get-FileHash "dist\Crust-$version.zip", dist\Crust.exe | Select-Object Hash, Path

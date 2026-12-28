@@ -1,6 +1,7 @@
 //! The settings window: groups on the left, their names and values on the right, drawn by the app itself. It exists only while open.
 
 use crate::config::{self, Config, Hotkey};
+use crate::update::{self, Release};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ use windows::core::{HSTRING, Result, w};
 
 // The windows crate has it under the common controls, which nothing else here needs.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The new version is downloaded.
+const WM_FETCHED: u32 = WM_APP;
 
 // Colours as 0xRRGGBB.
 const BACK: u32 = 0x111113;
@@ -41,6 +44,10 @@ const DIM: u32 = 0x8E8E94;
 const TRACK: u32 = 0x3A3A3F;
 /// The middle of the orange in the app's icon.
 const ACCENT: u32 = 0xF0702C;
+/// What is filled with the accent goes softly from the first to the second.
+const SOFT: (u32, u32) = (0xF78B3C, 0xE8501F);
+/// A filled button under the mouse.
+const BRIGHT: (u32, u32) = (0xFFA25C, 0xF26A3A);
 const ERROR: u32 = 0xFF7070;
 
 // Positions are for a 96 DPI screen and scaled when used.
@@ -65,7 +72,7 @@ const PAGES: [(&str, &str, &[Group]); 5] = [
     ("Clips", "\u{E8B2}", &[]),
     ("Sound", "\u{E720}", &[("Game", &[84, 124]), ("Microphone", &[158, 198, 238, 300, 340]), ("Crust", &[374, 436])]),
     ("Hotkeys", "\u{E765}", &[("Clips", &[84, 124, 164, 204]), ("Crust", &[238, 278])]),
-    ("App", "\u{E713}", &[("Files", &[84, 124, 164]), ("Start", &[198, 238, 278])]),
+    ("App", "\u{E713}", &[("Files", &[84, 124, 164]), ("Start", &[198, 238, 278]), ("Update", &[312, 352])]),
 ];
 const RECORDING: usize = 0;
 const CLIPS: usize = 1;
@@ -84,6 +91,7 @@ const CLIPS_TOP: i32 = 84;
 const PICTURE: (i32, i32) = (288, 162);
 /// How close to the edge the mouse resizes the window.
 const EDGE: i32 = 6;
+const CLEARS: &str = "clears the replay so far and ends a recording. Its file is kept.";
 
 // Fonts, in the order they are created.
 const TITLE: usize = 0;
@@ -126,6 +134,8 @@ enum Item {
     Auto,
     Browse,
     Storage,
+    /// Looks for a new version, then installs it.
+    Update,
     /// Plays a clip of the list.
     Play(usize),
     /// Copies it for Discord.
@@ -142,7 +152,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 30] = [
+const ITEMS: [(Item, usize, [i32; 4]); 31] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SOUND), ALL, [10, 140, 158, 176]),
@@ -169,6 +179,7 @@ const ITEMS: [(Item, usize, [i32; 4]); 30] = [
     (Storage, APP, [426, 130, 586, 158]),
     (Startup, APP, [550, 204, 586, 232]),
     (Auto, APP, [550, 244, 586, 272]),
+    (Update, APP, [446, 318, 586, 346]),
     (Folder, CLIPS, [470, 14, 560, 42]),
     (Save, ALL, [508, 476, 600, 508]),
     (Cancel, ALL, [420, 476, 500, 508]),
@@ -410,6 +421,16 @@ fn picture(clip: &Path, dpi: i32) -> Result<Picture> {
     }
 }
 
+/// How far the user is with getting a new version.
+#[derive(Clone, PartialEq)]
+enum News {
+    Unknown,
+    Looking,
+    Newest,
+    Ready(Release),
+    Fetching,
+}
+
 fn make_fonts(dpi: i32) -> [HFONT; 5] {
     [(16, 600, "Segoe UI"), (14, 400, "Segoe UI"), (12, 400, "Segoe UI"), (18, 600, "Segoe UI"), (16, 400, "Segoe MDL2 Assets")].map(|(size, weight, face)| {
         let mut f = LOGFONTW { lfHeight: -size * dpi / 96, lfWeight: weight, ..Default::default() };
@@ -453,6 +474,8 @@ struct Form {
     deleting: Cell<Option<usize>>,
     /// Which clips have a Discord copy.
     copies: RefCell<Vec<bool>>,
+    /// Changed by the thread that downloads, with what went wrong.
+    news: Arc<Mutex<(News, String)>>,
     on_active: Box<dyn Fn(bool)>,
     on_done: Box<dyn Fn(bool)>,
 }
@@ -544,6 +567,7 @@ pub fn open(
             pictures: Pictures::default(),
             deleting: Cell::new(None),
             copies: RefCell::new(Vec::new()),
+            news: Arc::new(Mutex::new((News::Unknown, String::new()))),
             on_active: Box::new(on_active),
             on_done: Box::new(on_done),
         })));
@@ -551,6 +575,15 @@ pub fn open(
         let _ = SetForegroundWindow(window);
     }
     Ok(())
+}
+
+/// Goes to the update button and looks for the new version, when the window is open.
+pub fn show_update() {
+    if let Some(f) = form() {
+        f.page.set(APP);
+        f.update();
+        f.redraw();
+    }
 }
 
 /// Whether the user is in the settings.
@@ -619,6 +652,36 @@ impl Painter<'_> {
             GdipDeletePath(path);
         }
     }
+
+    /// A box with round corners, filled from one color at its left to another at its right.
+    fn soft(&self, area @ [l, _, r, _]: [i32; 4], radius: i32, (left, right): (u32, u32)) {
+        // A bit wider than the box, or its first column gets the last color.
+        let [from, to] = [self.px(l) - 1, self.px(r) + 1].map(|x| PointF { X: x as f32, Y: 0.0 });
+        let path = self.round_path(area, radius);
+        unsafe {
+            let mut brush = std::ptr::null_mut();
+            GdipCreateLineBrush(&from, &to, 0xFF000000 | left, 0xFF000000 | right, WrapModeTileFlipXY, &mut brush);
+            GdipFillPath(self.graphics, brush as _, path);
+            GdipDeleteBrush(brush as _);
+            GdipDeletePath(path);
+        }
+    }
+
+    /// Text in the font that is selected now, going from one color at a point to another at a second one.
+    fn soft_text(&self, text: &str, (from, to): (PointF, PointF), (first, last): (u32, u32)) {
+        unsafe {
+            let (mut font, mut format, mut brush) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            GdipCreateFontFromDC(self.dc, &mut font);
+            GdipStringFormatGetGenericTypographic(&mut format);
+            GdipCreateLineBrush(&from, &to, 0xFF000000 | first, 0xFF000000 | last, WrapModeTileFlipXY, &mut brush);
+            GdipSetTextRenderingHint(self.graphics, TextRenderingHintAntiAliasGridFit);
+            let place = RectF { X: from.X, Y: from.Y, Width: 200.0, Height: 100.0 };
+            GdipDrawString(self.graphics, &HSTRING::from(text), -1, font, &place, format, brush as _);
+            GdipDeleteBrush(brush as _);
+            GdipDeleteFont(font);
+        }
+    }
+
     fn text(&self, text: &str, [l, t, r, b]: [i32; 4], font: usize, rgb: u32, format: DRAW_TEXT_FORMAT) {
         let mut rect = RECT { left: self.px(l), top: self.px(t), right: self.px(r), bottom: self.px(b) };
         let mut text: Vec<u16> = text.encode_utf16().collect();
@@ -673,15 +736,7 @@ impl Painter<'_> {
             let _ = GetTextExtentPoint32W(self.dc, &[b'C' as u16], &mut c);
             let (x, y) = ((self.px(left) + c.cx) as f32, (self.px(HEADER_HEIGHT) - c.cy) as f32 / 2.0);
             let (from, to) = (PointF { X: x, Y: y }, PointF { X: x + self.px(34) as f32, Y: y + c.cy as f32 });
-            let (mut font, mut format, mut brush) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-            GdipCreateFontFromDC(self.dc, &mut font);
-            GdipStringFormatGetGenericTypographic(&mut format);
-            GdipCreateLineBrush(&from, &to, 0xFFFFC04D, 0xFFE8401C, WrapModeTileFlipXY, &mut brush);
-            GdipSetTextRenderingHint(self.graphics, TextRenderingHintAntiAliasGridFit);
-            let place = RectF { X: x, Y: y, Width: 200.0, Height: 100.0 };
-            GdipDrawString(self.graphics, w!("rust"), -1, font, &place, format, brush as _);
-            GdipDeleteBrush(brush as _);
-            GdipDeleteFont(font);
+            self.soft_text("rust", (from, to), (0xFFC04D, 0xE8401C));
         }
     }
 
@@ -698,7 +753,7 @@ impl Painter<'_> {
     fn slider(&self, item: Item, name: &str, draft: &Draft, note: Option<(&str, u32)>) {
         let [l, t, r, b] = self.at.area(item);
         let usable = item != MicVolume || draft.config.mic;
-        let (rgb, accent, knob_rgb) = if usable { (TEXT, ACCENT, WHITE) } else { (DIM, TRACK, DIM) };
+        let (rgb, knob_rgb) = if usable { (TEXT, WHITE) } else { (DIM, DIM) };
         let top = if note.is_some() { t - 42 } else { t - 24 };
         self.text(name, [l, top, r - 80, top + 20], PLAIN, rgb, DT_LEFT);
         self.text(&draft.label(item), [r - 80, top, r, top + 20], PLAIN, rgb, DT_RIGHT);
@@ -709,7 +764,9 @@ impl Painter<'_> {
         let (left, right) = self.at.track(item);
         let knob = left + (draft.part(item) * (right - left) as f32) as i32;
         self.fill([l, y - 1, r, y + 2], TRACK);
-        self.fill([l, y - 1, knob, y + 2], accent);
+        if usable {
+            self.soft([l, y - 1, knob, y + 2], 1, SOFT);
+        }
         self.circle(knob, y, 7, knob_rgb);
     }
 
@@ -733,7 +790,11 @@ impl Painter<'_> {
         let [l, t, r, b] = self.at.area(item);
         self.name(item, name, if usable { TEXT } else { DIM });
         let y = (t + b) / 2;
-        self.round([l, y - 9, r, y + 9], 9, if on { ACCENT } else { TRACK }, true);
+        if on {
+            self.soft([l, y - 9, r, y + 9], 9, SOFT);
+        } else {
+            self.round([l, y - 9, r, y + 9], 9, TRACK, true);
+        }
         self.circle(if on { r - 9 } else { l + 9 }, y, 6, if !usable { BACK } else if on { 0xFFFFFF } else { DIM });
     }
 
@@ -749,6 +810,34 @@ impl Painter<'_> {
             self.round([l, t + 1, r, b - 1], 6, if listening { ACCENT } else if self.hover(item) { DIM } else { TRACK }, false);
             self.text(value, self.at.area(item), PLAIN, rgb, CENTER);
         }
+    }
+
+    /// This version, and what can be done to get a newer one.
+    fn update(&self) {
+        self.name(Update, &format!("Version {}", update::VERSION), TEXT);
+        let (news, problem) = self.form.news.lock().unwrap().clone();
+        let (text, usable) = match &news {
+            News::Unknown => ("Check for updates".into(), true),
+            News::Looking => ("Checking...".into(), false),
+            News::Newest => ("This is the newest".into(), false),
+            News::Ready(r) => (format!("Update to {}", r.version), true),
+            News::Fetching => ("Updating...".into(), false),
+        };
+        let area @ [l, t, r, b] = self.at.area(Update);
+        let (hover, button) = (usable && self.hover(Update), [l, t + 1, r, b - 1]);
+        if matches!(news, News::Ready(_)) {
+            self.soft(button, 6, if hover { BRIGHT } else { SOFT });
+            self.text(&text, area, PLAIN, WHITE, CENTER);
+        } else {
+            self.round(button, 6, if hover { DIM } else { TRACK }, false);
+            self.text(&text, area, PLAIN, if usable { TEXT } else { DIM }, CENTER);
+        }
+        let (note, rgb) = match news {
+            _ if !problem.is_empty() => (problem, ERROR),
+            News::Ready(_) => (format!("Updating {CLEARS}"), DIM),
+            _ => return,
+        };
+        self.text(&note, [LEFT + 2, t + 40, r, t + 76], SMALL, rgb, DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
     /// The picture of a clip, or an empty box until there is one.
@@ -856,7 +945,14 @@ impl Painter<'_> {
             if open {
                 self.round(a, 7, SELECTED, true);
             }
-            self.text(icon, [l + 12, t, l + 32, b], ICON, if open { ACCENT } else { DIM }, DT_VCENTER | DT_SINGLELINE);
+            if open {
+                unsafe { SelectObject(self.dc, self.form.fonts[ICON].into()) };
+                // The icons are 16 high.
+                let (x, y) = (self.px(l + 12) as f32, self.px((t + b) / 2 - 8) as f32);
+                self.soft_text(icon, (PointF { X: x, Y: y }, PointF { X: x, Y: y + self.px(16) as f32 }), SOFT);
+            } else {
+                self.text(icon, [l + 12, t, l + 32, b], ICON, DIM, DT_VCENTER | DT_SINGLELINE);
+            }
             self.text(name, [l + 40, t, r, b], PLAIN, if open || self.hover(Page(n)) { WHITE } else { DIM }, DT_VCENTER | DT_SINGLELINE);
         }
     }
@@ -924,6 +1020,7 @@ impl Painter<'_> {
                 self.stepper(Storage, "Keep replay in", &draft);
                 self.switch(Startup, "Start with Windows", true, draft.config.autostart);
                 self.switch(Auto, "Turn on and off with games", true, draft.config.auto_on_off);
+                self.update();
             }
             _ => {}
         }
@@ -938,17 +1035,18 @@ impl Painter<'_> {
 
     fn footer(&self) {
         let error = self.form.error.borrow();
+        let saving = format!("Saving {CLEARS}");
         let (note, rgb, top) = if !error.is_empty() {
             (error.as_str(), ERROR, 60)
         } else {
-            ("Saving clears the replay so far and ends a recording. Its file is kept.", DIM, 52)
+            (saving.as_str(), DIM, 52)
         };
         self.text(note, [LEFT, self.at.height - top, self.at.area(Cancel)[0] - 4, self.at.height - 10], SMALL, rgb, DT_WORDBREAK | DT_END_ELLIPSIS);
         if !self.form.changed() {
             return;
         }
         self.text("Cancel", self.at.area(Cancel), PLAIN, if self.hover(Cancel) { DIM } else { WHITE }, CENTER);
-        self.round(self.at.area(Save), 7, if self.hover(Save) { 0xF58A50 } else { ACCENT }, true);
+        self.soft(self.at.area(Save), 7, if self.hover(Save) { BRIGHT } else { SOFT });
         self.text("Save", self.at.area(Save), PLAIN, WHITE, CENTER);
     }
 }
@@ -1057,6 +1155,57 @@ impl Form {
                 CoUninitialize();
             }
         });
+    }
+
+    /// Looks for a new version, or downloads the one that was found. On a thread, because it takes seconds.
+    fn update(&self) {
+        let mut news = self.news.lock().unwrap();
+        let release = match &news.0 {
+            News::Unknown => None,
+            // The app starts again after an update.
+            News::Ready(_) if self.changed() => {
+                news.1 = "Save or cancel your changes first.".into();
+                return;
+            }
+            News::Ready(r) => Some(r.clone()),
+            _ => return,
+        };
+        *news = (if release.is_some() { News::Fetching } else { News::Looking }, String::new());
+        let (news, window) = (self.news.clone(), self.window.0 as usize);
+        std::thread::spawn(move || {
+            let window = Some(HWND(window as _));
+            let result = match &release {
+                None => update::look().map(|found| found.map_or(News::Newest, News::Ready)),
+                Some(r) => update::fetch(r).map(|()| News::Fetching),
+            };
+            let fetched = release.is_some() && result.is_ok();
+            *news.lock().unwrap() = result.map_or_else(
+                |e| {
+                    crate::log(&format!("Update: {e}"));
+                    let what = if release.is_some() { "update. Try again, or get it from the GitHub page." } else { "check. Is the internet working?" };
+                    (release.map_or(News::Unknown, News::Ready), format!("Could not {what}"))
+                },
+                |news| (news, String::new()),
+            );
+            unsafe {
+                if fetched {
+                    let _ = PostMessageW(window, WM_FETCHED, WPARAM(0), LPARAM(0));
+                }
+                let _ = InvalidateRect(window, None, false);
+            }
+        });
+    }
+
+    /// Puts the downloaded version in place and starts it.
+    fn install(&self) {
+        match update::install() {
+            Ok(()) => crate::restart_updated(),
+            Err(e) => {
+                crate::log(&format!("Update: {e}"));
+                *self.news.lock().unwrap() = (News::Unknown, "Could not replace Crust.exe in its folder.".into());
+                self.redraw();
+            }
+        }
     }
 
     fn redraw(&self) {
@@ -1208,6 +1357,7 @@ impl Form {
                 self.error.borrow_mut().clear();
                 self.listening.set(Some(item));
             }
+            Update => self.update(),
             _ => self.draft.borrow_mut().step(item, true),
         }
         self.redraw();
@@ -1243,7 +1393,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Resolution | Rate | Bitrate | MicVolume | OwnVolume | MicDevice | Storage))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | GameOnly | Mic | MicFile | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | GameOnly | Mic | MicFile | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Update | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) => return self.save(),
@@ -1485,6 +1635,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             let header = point.1 < HEADER_HEIGHT && f.hit(point).is_none();
             return LRESULT(if header { HTCAPTION } else { HTCLIENT } as isize);
         }
+        WM_FETCHED => f.install(),
         WM_CLOSE => f.close(),
         _ => return default(),
     }

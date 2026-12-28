@@ -13,6 +13,7 @@ mod settings;
 mod small;
 mod sound;
 mod toast;
+mod update;
 mod video;
 
 use buffer::{Buffer, Shared};
@@ -43,6 +44,7 @@ const WM_NOTICE: u32 = WM_APP + 2;
 /// With 1 when new settings were saved, and 0 when the window closed.
 const WM_SETTINGS_DONE: u32 = WM_APP + 3;
 const WM_SETTINGS_ACTIVE: u32 = WM_APP + 4;
+const WM_UPDATED: u32 = WM_APP + 5;
 
 // Shared by the hotkeys and the tray menu.
 const SAVE: usize = 1;
@@ -52,8 +54,13 @@ const SETTINGS: usize = 4;
 const QUIT: usize = 5;
 const ON_OFF: usize = 6;
 const SMALL: usize = 7;
+const UPDATE: usize = 8;
 /// The timer that gives back start-up memory.
 const TRIM: usize = 2;
+/// The timer that looks for a new version: soon after the start, then every hour, in case it was not possible before.
+const NEWS: usize = 3;
+const NEWS_FIRST: u32 = 60_000;
+const NEWS_AGAIN: u32 = 3_600_000;
 
 // In icon/app.res.
 const ICON_ON: usize = 3;
@@ -137,6 +144,8 @@ thread_local! {
     static RESTART: Cell<bool> = const { Cell::new(false) };
     /// Set to start the app again, turned the other way.
     static SWITCH: Cell<bool> = const { Cell::new(false) };
+    /// Set to start the app again as the version that took its place.
+    static UPDATED: Cell<bool> = const { Cell::new(false) };
     /// The next `App::skip`.
     static SKIP: Cell<u32> = const { Cell::new(0) };
 }
@@ -274,7 +283,7 @@ impl App {
             let volume = self.config.own_volume;
             std::thread::spawn(move || sound::play(sound::PROBLEM, volume));
         }
-        let clip = n.ok.then(|| PathBuf::from(n.text.lines().next().unwrap_or_default()));
+        let clip = n.ok.then(|| toast::Click::Clip(n.text.lines().next().unwrap_or_default().into()));
         toast::show(n.title, ICON_ON, clip);
         // Windows keeps its own notification, so a problem can be read after the game.
         self.tray(NIM_MODIFY, (!n.ok).then_some(&n));
@@ -388,6 +397,39 @@ fn start_again(arguments: &[&str]) -> std::result::Result<(), String> {
     std::process::Command::new(app).args(arguments).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Tells once a day about a new version. Never during a game.
+fn look_for_news() {
+    let playing = game::current().is_some() || APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.playing().is_some()));
+    if playing || !update::is_due() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let Ok(found) = update::look() else { return };
+        if found.is_some() {
+            // One may have started meanwhile. Then it is told later.
+            if game::current().is_some() {
+                return;
+            }
+            toast::show("New version|Click to update", ICON_ON, Some(toast::Click::Update));
+        }
+        update::looked();
+    });
+}
+
+/// Opens the settings at the new version. For any thread.
+pub fn open_update() {
+    unsafe {
+        if let Ok(window) = FindWindowW(w!("Crust"), None) {
+            let _ = PostMessageW(Some(window), WM_COMMAND, WPARAM(UPDATE), LPARAM(0));
+        }
+    }
+}
+
+/// Ends this version, after a newer one took its place.
+pub fn restart_updated() {
+    let _ = unsafe { PostMessageW(Some(WINDOW.get()), WM_UPDATED, WPARAM(0), LPARAM(0)) };
+}
+
 /// Turns on when a game is in front, and off after it closed. Runs every few seconds.
 fn watch(window: HWND) {
     let found = game::current();
@@ -434,6 +476,10 @@ fn command(window: HWND, id: usize) {
             open(&folder);
         }
         SETTINGS => open_settings(),
+        UPDATE => {
+            open_settings();
+            settings::show_update();
+        }
         SMALL => {
             let _ = start_again(&["small"]).map_err(|e| log(&format!("Discord copy: {e}")));
         }
@@ -465,6 +511,10 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             let _ = KillTimer(Some(window), TRIM);
             let _ = K32EmptyWorkingSet(GetCurrentProcess());
         },
+        WM_TIMER if wparam.0 == NEWS => {
+            unsafe { SetTimer(Some(window), NEWS, NEWS_AGAIN, None) };
+            look_for_news();
+        }
         WM_TIMER => watch(window),
         WM_NOTICE => {
             let notice = unsafe { Box::from_raw(lparam.0 as *mut Notice) };
@@ -484,6 +534,11 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         }
         WM_SETTINGS_DONE if wparam.0 != 0 => {
             RESTART.set(true);
+            let _ = unsafe { DestroyWindow(window) };
+        }
+        WM_UPDATED => {
+            SKIP.set(APP.with_borrow(|a| a.as_ref().map_or(0, |a| a.skip)));
+            UPDATED.set(true);
             let _ = unsafe { DestroyWindow(window) };
         }
         // Off while the user is in the settings, so the current keys can be pressed into its hotkey boxes.
@@ -571,6 +626,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         if config.auto_on_off {
             SetTimer(Some(hwnd), 1, 3000, None);
         }
+        SetTimer(Some(hwnd), NEWS, NEWS_FIRST, None);
         if on {
             SetTimer(Some(hwnd), TRIM, 4000, None);
         }
@@ -674,16 +730,29 @@ fn start() -> std::result::Result<(), String> {
     };
     let _ = std::fs::remove_file(app_folder().join("log.txt"));
     // Opened by the user, not turned on or off by the process before this one, which tells it by itself.
-    let mut opened = arguments.is_empty();
-    if opened {
+    let updated = arguments.get(2).is_some_and(|a| a == "updated");
+    let mut opened = arguments.is_empty() || updated;
+    if updated {
+        toast::show("Crust is updated", if on { ICON_ON } else { ICON_OFF }, None);
+        std::thread::spawn(update::clean_up);
+    } else if opened {
         toast::show("Crust is on", ICON_ON, None);
     }
     loop {
         run(on, std::mem::take(&mut opened), skip)?;
-        if SWITCH.take() {
+        let updated = UPDATED.take();
+        if SWITCH.take() || updated {
             // A new process, because the video and graphics code stays in memory until this one ends.
             if let Ok(single) = single {
                 let _ = unsafe { CloseHandle(single) };
+            }
+            if updated {
+                let arguments = [if on { "on" } else { "off" }, &SKIP.get().to_string(), "updated"];
+                return start_again(&arguments).or_else(|e| {
+                    log(&format!("Update: {e}"));
+                    update::undo();
+                    start_again(&arguments[..2])
+                });
             }
             start_again(&[if on { "off" } else { "on" }, &SKIP.get().to_string()])?;
             let toast = if on { toast::show("Crust is off", ICON_OFF, None) } else { toast::show("Crust is on", ICON_ON, None) };

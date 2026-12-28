@@ -55,7 +55,7 @@ pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
             }
         },
     };
-    let toast = toast::show(text, crate::ICON_ON, copy);
+    let toast = toast::show(text, crate::ICON_ON, copy.map(toast::Click::Clip));
     sound::play(notes, volume);
     clean_up(folder);
     let _ = toast.join();
