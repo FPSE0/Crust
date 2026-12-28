@@ -66,6 +66,11 @@ unsafe fn file_name(process: u32) -> Option<String> {
 }
 
 impl Game {
+    #[cfg(test)]
+    pub fn of(process: u32) -> Self {
+        Game { window: HWND::default(), process }
+    }
+
     pub fn is_running(&self) -> bool {
         unsafe {
             match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, self.process) {
@@ -125,10 +130,9 @@ mod tests {
 
     #[test]
     fn knows_when_a_process_ended() {
-        let game = |process| Game { window: HWND::default(), process };
-        assert!(game(std::process::id()).is_running());
+        assert!(Game::of(std::process::id()).is_running());
         let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         child.wait().unwrap();
-        assert!(!game(child.id()).is_running());
+        assert!(!Game::of(child.id()).is_running());
     }
 }

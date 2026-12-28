@@ -13,6 +13,9 @@ pub struct Packet {
     pub data: Arc<[u8]>,
 }
 
+/// What the PC plays, and the microphone if it is kept apart. Both cover the same time.
+pub type Sound = (Packet, Option<Packet>);
+
 /// A frame of the replay.
 #[derive(Clone)]
 pub struct Frame {
@@ -49,9 +52,10 @@ pub struct VideoFormat {
 }
 
 pub enum Event {
-    Format(Arc<VideoFormat>),
+    /// The second one tells whether the microphone is kept apart.
+    Format(Arc<VideoFormat>, bool),
     Video(Packet),
-    Audio(Packet),
+    Audio(Sound),
 }
 
 #[derive(Default)]
@@ -59,7 +63,9 @@ pub struct Buffer {
     keep: i64,
     format: Option<Arc<VideoFormat>>,
     video: VecDeque<Frame>,
-    audio: VecDeque<Packet>,
+    audio: VecDeque<Sound>,
+    /// Whether the microphone is kept apart.
+    apart: bool,
     recorder: Option<Sender<Event>>,
 }
 
@@ -68,19 +74,20 @@ pub type Shared = Arc<Mutex<Buffer>>;
 pub struct Snapshot {
     pub format: Arc<VideoFormat>,
     pub video: Vec<Frame>,
-    pub audio: Vec<Packet>,
+    pub audio: Vec<Sound>,
+    pub apart: bool,
 }
 
 impl Buffer {
-    pub fn new(seconds: u32) -> Self {
-        Buffer { keep: seconds as i64 * SECOND, ..Default::default() }
+    pub fn new(seconds: u32, apart: bool) -> Self {
+        Buffer { keep: seconds as i64 * SECOND, apart, ..Default::default() }
     }
 
     /// A new encoder session started. Old frames cannot share a file with the new ones.
     pub fn set_format(&mut self, format: VideoFormat) {
         let format = Arc::new(format);
         self.video.clear();
-        self.send(|| Event::Format(format.clone()));
+        self.send(|| Event::Format(format.clone(), self.apart));
         self.format = Some(format);
     }
 
@@ -125,11 +132,11 @@ impl Buffer {
         }
     }
 
-    pub fn push_audio(&mut self, p: Packet) {
-        self.send(|| Event::Audio(p.clone()));
-        let oldest_wanted = self.video.front().map_or(p.pts - self.keep, |v| v.pts) - SECOND;
-        self.audio.push_back(p);
-        while self.audio.front().is_some_and(|a| a.pts < oldest_wanted) {
+    pub fn push_audio(&mut self, s: Sound) {
+        self.send(|| Event::Audio(s.clone()));
+        let oldest_wanted = self.video.front().map_or(s.0.pts - self.keep, |v| v.pts) - SECOND;
+        self.audio.push_back(s);
+        while self.audio.front().is_some_and(|a| a.0.pts < oldest_wanted) {
             self.audio.pop_front();
         }
     }
@@ -142,13 +149,14 @@ impl Buffer {
             format: self.format.clone()?,
             video: self.video.iter().cloned().collect(),
             audio: self.audio.iter().cloned().collect(),
+            apart: self.apart,
         })
     }
 
     pub fn start_recording(&mut self, sender: Sender<Event>) {
         self.recorder = Some(sender);
         if let Some(f) = self.format.clone() {
-            self.send(|| Event::Format(f));
+            self.send(|| Event::Format(f, self.apart));
         }
     }
 
@@ -175,24 +183,24 @@ mod tests {
 
     #[test]
     fn keeps_requested_length_and_starts_on_keyframe() {
-        let mut b = Buffer::new(5);
+        let mut b = Buffer::new(5, false);
         b.set_format(VideoFormat { width: 2, height: 2, fps: 10, bitrate: 1, hevc: false, header: vec![] });
         for i in 0..200 {
             b.push_video(packet(i * SECOND / 10, i % 10 == 0));
-            b.push_audio(packet(i * SECOND / 10, false));
+            b.push_audio((packet(i * SECOND / 10, false), None));
             let s = b.snapshot().unwrap();
             assert!(s.video[0].key);
             let length = s.video.last().unwrap().pts - s.video[0].pts;
             assert!(length <= 6 * SECOND);
             assert!(i < 50 || length >= 5 * SECOND);
-            assert!(s.audio[0].pts <= s.video[0].pts, "audio must cover the whole clip");
+            assert!(s.audio[0].0.pts <= s.video[0].pts, "audio must cover the whole clip");
         }
         assert!(b.audio.len() <= 75);
     }
 
     #[test]
     fn format_change_drops_old_video() {
-        let mut b = Buffer::new(5);
+        let mut b = Buffer::new(5, false);
         let f = |w| VideoFormat { width: w, height: 2, fps: 10, bitrate: 1, hevc: false, header: vec![] };
         b.set_format(f(2));
         b.push_video(packet(0, true));

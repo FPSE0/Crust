@@ -3,7 +3,7 @@
 
 use crate::buffer::{Packet, SECOND};
 use crate::mp4::set_video_attributes;
-use crate::{mp4, nvidia, sound, toast, video};
+use crate::{game, mp4, nvidia, sound, toast, video};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,8 @@ const PART: &str = " part";
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Makes the copy next to a clip, or else the newest one, and puts it on the clipboard, to paste into a chat.
-pub fn run(folder: &Path, clip: Option<PathBuf>) {
+/// `volume` is for Crust's own sounds.
+pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
     let _single = unsafe {
         let single = CreateMutexW(None, false, w!("CrustDiscordCopy"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -55,7 +56,7 @@ pub fn run(folder: &Path, clip: Option<PathBuf>) {
         },
     };
     let toast = toast::show(text, crate::ICON_ON, copy);
-    sound::play(notes);
+    sound::play(notes, volume);
     clean_up(folder);
     let _ = toast.join();
 }
@@ -126,7 +127,8 @@ fn copy_of(clip: &Path) -> std::result::Result<PathBuf, String> {
     let name = |end: &str| clip.with_file_name(format!("{}{MARK}{end}.mp4", clip.file_stem().unwrap_or_default().to_string_lossy()));
     let copy = name("");
     if !copy.exists() {
-        toast::show("Making a Discord copy", crate::ICON_ON, None);
+        let text = if game::current().is_some() { "Making a Discord copy|Slower while you play" } else { "Making a Discord copy" };
+        toast::show(text, crate::ICON_ON, None);
         // Gets its real name when it is complete.
         let part = name(PART);
         let made = make(clip, &part).and_then(|_| std::fs::rename(&part, &copy).map_err(|e| e.to_string()));
@@ -182,8 +184,8 @@ fn to_clipboard(path: &Path) -> Result<()> {
 fn make(clip: &Path, copy: &Path) -> std::result::Result<(), String> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.message().to_string())? };
     let work = || {
-        // Most encoders go a little over what they are asked for, and a second try takes as long as the first.
-        let mut room = LIMIT * 95 / 100;
+        // Encoders went up to 11% over what they were asked for, and a second try takes as long as the first.
+        let mut room = LIMIT * 88 / 100;
         // Encoders can miss the size they are asked for, so it is checked and tried again smaller.
         for _ in 0..3 {
             // From the best looking one to the one that works everywhere.
@@ -264,8 +266,6 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
         reading.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
         let device = if how == How::Cpu { None } else { Some(video::create_device()?.0) };
         if let Some(device) = &device {
-            // A game that runs meanwhile goes first.
-            let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(-7);
             let (mut token, mut manager) = (0, None);
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager = manager.unwrap();
@@ -360,6 +360,7 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
         let frame = SECOND / plan.fps as i64;
         let mut open = 1 + audio_out.is_some() as u32;
         let mut next = 0;
+        let mut count = 0;
         let write = |p: Packet, decode: i64| -> Result<()> {
             let sample = mp4::sample(p.pts, frame, p.key, &p.data)?;
             sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, decode as u64)?;
@@ -374,6 +375,15 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
             }
             let Some(sample) = sample else { continue };
             if stream == video {
+                if let Some(device) = &device
+                    && count % 60 == 0
+                {
+                    // The game goes first while it is being played, but that makes a copy take minutes.
+                    // In another window the user is waiting for the copy.
+                    let priority = if game::current().is_some() { -7 } else { 0 };
+                    let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(priority);
+                }
+                count += 1;
                 // Leaves out frames for a lower frame rate. A quarter frame of slack keeps small time errors out.
                 if time + frame / 4 < next {
                     continue;

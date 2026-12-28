@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 pub const SECONDS: std::ops::RangeInclusive<u32> = 5..=1200;
 /// In percent. Quiet microphones need more than 100.
 pub const MIC_VOLUMES: std::ops::RangeInclusive<u32> = 0..=300;
+/// In percent.
+pub const OWN_VOLUMES: std::ops::RangeInclusive<u32> = 0..=100;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -17,8 +19,16 @@ pub struct Config {
     pub hevc: bool,
     /// Keeps the replay on the drive of the output folder instead of in memory.
     pub drive: bool,
+    /// Leaves other apps, such as a voice chat, out while a game is running.
+    pub game_only: bool,
     pub mic: bool,
     pub mic_volume: u32,
+    /// The id Windows gives the microphone. Empty is the one chosen in Windows.
+    pub mic_device: String,
+    /// Also saves the game and the microphone as sound files of their own, for editing.
+    pub mic_file: bool,
+    /// Of the sounds Crust itself makes.
+    pub own_volume: u32,
     pub save_key: Hotkey,
     pub record_key: Hotkey,
     pub on_off_key: Hotkey,
@@ -69,9 +79,13 @@ fn defaults(base: &Path) -> Config {
         stretch: true,
         hevc: false,
         drive: false,
+        game_only: false,
         // Recording a voice is something to choose.
         mic: false,
         mic_volume: 100,
+        mic_device: String::new(),
+        mic_file: false,
+        own_volume: 100,
         save_key: hotkey_from(2, 0x79).unwrap(),
         record_key: hotkey_from(2, 0x78).unwrap(),
         on_off_key: hotkey_from(2, 0x77).unwrap(),
@@ -93,7 +107,7 @@ fn to_text(c: &Config, base: &Path) -> String {
     };
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
-         replay_seconds = {}\nbitrate_mbps = {}\nfps = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nreplay_in = {}\nmic = {}\nmic_volume = {}\n\
+         replay_seconds = {}\nbitrate_mbps = {}\nfps = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nreplay_in = {}\ngame_sound_only = {}\nmic = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
          save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nstart_with_windows = {}\nauto_on_off = {}\noutput_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
@@ -101,8 +115,12 @@ fn to_text(c: &Config, base: &Path) -> String {
         if c.stretch { "on" } else { "off" },
         if c.hevc { "on" } else { "off" },
         if c.drive { "drive" } else { "ram" },
+        if c.game_only { "on" } else { "off" },
         if c.mic { "on" } else { "off" },
         c.mic_volume,
+        c.mic_device,
+        if c.mic_file { "on" } else { "off" },
+        c.own_volume,
         c.save_key.text,
         c.record_key.text,
         c.on_off_key.text,
@@ -148,8 +166,12 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
                     _ => return Err("replay_in must be ram or drive".into()),
                 }
             }
+            "game_sound_only" => c.game_only = switch()?,
             "mic" => c.mic = switch()?,
             "mic_volume" => c.mic_volume = number(*MIC_VOLUMES.start(), *MIC_VOLUMES.end())?,
+            "mic_device" => c.mic_device = value.into(),
+            "mic_own_file" => c.mic_file = switch()?,
+            "crust_volume" => c.own_volume = number(*OWN_VOLUMES.start(), *OWN_VOLUMES.end())?,
             "save_replay_key" => c.save_key = parse_hotkey(value)?,
             "record_key" => c.record_key = parse_hotkey(value)?,
             "on_off_key" => c.on_off_key = parse_hotkey(value)?,
@@ -232,6 +254,10 @@ mod tests {
         c.drive = true;
         c.mic = true;
         c.mic_volume = 250;
+        c.game_only = true;
+        c.mic_file = true;
+        c.own_volume = 35;
+        c.mic_device = "{0.0.1.00000000}.{22e123ab-b54f}".into();
         c.autostart = true;
         c.auto_on_off = true;
         c.window_size = (900, 700);

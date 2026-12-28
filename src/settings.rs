@@ -57,7 +57,7 @@ const MARGIN: i32 = 20;
 const PAGES: [(&str, &str, &[i32]); 5] = [
     ("Recording", "\u{E714}", &[132, 212, 256, 300, 344, 388]),
     ("Clips", "\u{E8B2}", &[]),
-    ("Sound", "\u{E720}", &[108]),
+    ("Sound", "\u{E720}", &[108, 152, 196, 262, 306]),
     ("Hotkeys", "\u{E765}", &[108, 152, 196]),
     ("App", "\u{E713}", &[108, 152, 196]),
 ];
@@ -106,8 +106,12 @@ enum Item {
     Resolution,
     Rate,
     Bitrate,
+    GameOnly,
     Mic,
+    MicDevice,
     MicVolume,
+    MicFile,
+    OwnVolume,
     SaveKey,
     RecordKey,
     OnOffKey,
@@ -122,6 +126,8 @@ enum Item {
     ForDiscord(usize),
     /// Asks first, then moves it to the Recycle Bin.
     Delete(usize),
+    /// Moves only the Discord copy of a clip there.
+    DeleteCopy(usize),
     Folder,
     Save,
     Cancel,
@@ -130,7 +136,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 26] = [
+const ITEMS: [(Item, usize, [i32; 4]); 30] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SOUND), ALL, [10, 140, 158, 176]),
@@ -143,8 +149,12 @@ const ITEMS: [(Item, usize, [i32; 4]); 26] = [
     (Rate, RECORDING, [440, 308, 600, 336]),
     (Stretch, RECORDING, [564, 352, 600, 380]),
     (Hevc, RECORDING, [564, 396, 600, 424]),
-    (Mic, SOUND, [564, 72, 600, 100]),
-    (MicVolume, SOUND, [191, 144, 601, 168]),
+    (GameOnly, SOUND, [564, 72, 600, 100]),
+    (Mic, SOUND, [564, 116, 600, 144]),
+    (MicDevice, SOUND, [330, 160, 600, 188]),
+    (MicVolume, SOUND, [191, 232, 601, 256]),
+    (MicFile, SOUND, [564, 270, 600, 298]),
+    (OwnVolume, SOUND, [191, 342, 601, 366]),
     (RecordKey, HOTKEYS, [440, 72, 600, 100]),
     (SaveKey, HOTKEYS, [440, 116, 600, 144]),
     (DiscordKey, HOTKEYS, [440, 160, 600, 188]),
@@ -182,12 +192,13 @@ impl Layout {
 
     fn area(self, item: Item) -> [i32; 4] {
         let (dx, dy) = (self.width - WIDTH, self.height - HEIGHT);
-        if let Play(n) | ForDiscord(n) | Delete(n) = item {
+        if let Play(n) | ForDiscord(n) | Delete(n) | DeleteCopy(n) = item {
             let [l, t, r, b] = self.card(n);
             let icons = b - CAPTION + 9;
             return match item {
                 Delete(_) => [r - 26, icons, r, icons + 28],
                 ForDiscord(_) => [r - 54, icons, r - 28, icons + 28],
+                DeleteCopy(_) => [r - 82, icons, r - 56, icons + 28],
                 _ => [l, t, r, b],
             };
         }
@@ -196,7 +207,7 @@ impl Layout {
             Page(_) => [l, t, r, b],
             Save | Cancel => [l + dx, t + dy, r + dx, b + dy],
             // These get wider.
-            Length | Bitrate | MicVolume | Browse => [l, t, r + dx, b],
+            Length | Bitrate | MicDevice | MicVolume | OwnVolume | Browse => [l, t, r + dx, b],
             _ => [l + dx, t, r + dx, b],
         }
     }
@@ -234,11 +245,13 @@ impl Layout {
 #[derive(Clone, PartialEq, Debug)]
 struct Draft {
     config: Config,
+    /// Ids and names, looked up when the page is opened.
+    microphones: Vec<(String, String)>,
 }
 
 impl Draft {
     fn new(config: &Config) -> Self {
-        Draft { config: config.clone() }
+        Draft { config: config.clone(), microphones: Vec::new() }
     }
 
     /// Moves a value one step, for the arrow buttons and arrow keys.
@@ -257,9 +270,20 @@ impl Draft {
             Stretch if c.video_size.is_some() => c.stretch = !c.stretch,
             Hevc => c.hevc = !c.hevc,
             Storage => c.drive = up,
+            GameOnly => c.game_only = !c.game_only,
             Mic => c.mic = !c.mic,
+            MicFile if c.mic => c.mic_file = !c.mic_file,
+            OwnVolume => {
+                c.own_volume = nudge(c.own_volume, 5).clamp(*config::OWN_VOLUMES.start(), *config::OWN_VOLUMES.end())
+            }
             Startup => c.autostart = !c.autostart,
             Auto => c.auto_on_off = !c.auto_on_off,
+            MicDevice if c.mic => {
+                // The first choice is the one chosen in Windows.
+                let at = self.microphones.iter().position(|m| m.0 == c.mic_device).map_or(0, |n| n + 1);
+                let at = if up { (at + 1).min(self.microphones.len()) } else { at.saturating_sub(1) };
+                c.mic_device = if at == 0 { String::new() } else { self.microphones[at - 1].0.clone() };
+            }
             MicVolume if c.mic => {
                 c.mic_volume = nudge(c.mic_volume, 5).clamp(*config::MIC_VOLUMES.start(), *config::MIC_VOLUMES.end())
             }
@@ -275,6 +299,7 @@ impl Draft {
             Length => self.config.replay_seconds = value(config::SECONDS).next_multiple_of(5).min(*config::SECONDS.end()),
             Bitrate => self.config.bitrate_mbps = value(BITRATES),
             MicVolume if self.config.mic => self.config.mic_volume = value(config::MIC_VOLUMES) / 5 * 5,
+            OwnVolume => self.config.own_volume = value(config::OWN_VOLUMES) / 5 * 5,
             _ => {}
         }
     }
@@ -284,6 +309,7 @@ impl Draft {
         let (value, range) = match item {
             Length => (self.config.replay_seconds, config::SECONDS),
             MicVolume => (self.config.mic_volume, config::MIC_VOLUMES),
+            OwnVolume => (self.config.own_volume, config::OWN_VOLUMES),
             _ => (self.config.bitrate_mbps, BITRATES),
         };
         (value - range.start()) as f32 / (range.end() - range.start()) as f32
@@ -294,7 +320,11 @@ impl Draft {
         match item {
             Length => format!("{}:{:02}", c.replay_seconds / 60, c.replay_seconds % 60),
             Bitrate => format!("{} Mbps", c.bitrate_mbps),
+            MicDevice if c.mic_device.is_empty() => "Windows default".into(),
+            MicDevice => self.microphones.iter().find(|m| m.0 == c.mic_device).map_or("Not plugged in", |m| &m.1).into(),
             MicVolume => format!("{}%", c.mic_volume),
+            OwnVolume if c.own_volume == 0 => "Off".into(),
+            OwnVolume => format!("{}%", c.own_volume),
             Quality => {
                 QUALITIES.iter().find(|q| q.0 == c.bitrate_mbps).map_or("Custom", |q| q.1).into()
             }
@@ -413,6 +443,8 @@ struct Form {
     pictures: Pictures,
     /// The clip whose delete button was clicked once.
     deleting: Cell<Option<usize>>,
+    /// Which clips have a Discord copy.
+    copies: RefCell<Vec<bool>>,
     on_active: Box<dyn Fn(bool)>,
     on_close: Box<dyn Fn(bool)>,
 }
@@ -502,6 +534,7 @@ pub fn open(
             clips: RefCell::default(),
             pictures: Pictures::default(),
             deleting: Cell::new(None),
+            copies: RefCell::new(Vec::new()),
             on_active: Box::new(on_active),
             on_close: Box::new(on_close),
         })));
@@ -668,10 +701,12 @@ impl Painter<'_> {
     }
 
     fn stepper(&self, item: Item, name: &str, draft: &Draft) {
-        let a @ [l, t, r, b] = self.at.area(item);
-        let arrows = if self.hover(item) { WHITE } else { DIM };
-        self.name(item, name, TEXT);
-        self.text(&draft.label(item), a, PLAIN, TEXT, CENTER);
+        let [l, t, r, b] = self.at.area(item);
+        let usable = item != MicDevice || draft.config.mic;
+        let rgb = if usable { TEXT } else { DIM };
+        let arrows = if !usable { TRACK } else if self.hover(item) { WHITE } else { DIM };
+        self.name(item, name, rgb);
+        self.text(&draft.label(item), [l + 24, t, r - 24, b], PLAIN, rgb, CENTER | DT_END_ELLIPSIS);
         let y = (t + b) / 2;
         self.lines(&[(l + 20, y - 4), (l + 16, y), (l + 20, y + 4)], arrows);
         self.lines(&[(r - 6, y - 4), (r - 2, y), (r - 6, y + 4)], arrows);
@@ -745,15 +780,28 @@ impl Painter<'_> {
             // The small line also tells what the icon under the mouse does.
             let asking = self.form.deleting.get() == Some(n);
             let (copy, delete) = (self.hover(ForDiscord(n)), self.hover(Delete(n)));
+            let (has_copy, delete_copy) = (self.form.copies.borrow().get(n) == Some(&true), self.hover(DeleteCopy(n)));
             let (small, rgb) = match () {
                 _ if asking => ("Click again to delete", ERROR),
                 _ if delete => ("Delete", ERROR),
+                _ if delete_copy => ("Delete copy", ERROR),
                 _ if copy => ("Copy for Discord", ACCENT),
                 _ => (time.as_str(), DIM),
             };
             let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
-            self.text(name, [l, below + 5, r - 58, below + 25], PLAIN, TEXT, line);
-            self.text(small, [l, below + 25, r - 58, below + 42], SMALL, rgb, line);
+            let end = if has_copy { r - 86 } else { r - 58 };
+            self.text(name, [l, below + 5, end, below + 25], PLAIN, TEXT, line);
+            self.text(small, [l, below + 25, end, below + 42], SMALL, rgb, line);
+            if has_copy {
+                // The copy icon with a small cross on its corner.
+                let area = self.at.area(DeleteCopy(n));
+                let rgb = if delete_copy { ERROR } else { DIM };
+                self.text("\u{E8C8}", area, ICON, rgb, CENTER);
+                let (x, y) = (area[2] - 7, area[3] - 8);
+                self.circle(x, y, 6, BACK);
+                self.lines(&[(x - 3, y - 3), (x + 3, y + 3)], rgb);
+                self.lines(&[(x + 3, y - 3), (x - 3, y + 3)], rgb);
+            }
             self.text("\u{E8C8}", self.at.area(ForDiscord(n)), ICON, if copy { ACCENT } else { DIM }, CENTER);
             self.text("\u{E74D}", self.at.area(Delete(n)), ICON, if asking || delete { ERROR } else { DIM }, CENTER);
         }
@@ -829,8 +877,12 @@ impl Painter<'_> {
                 self.switch(Hevc, "Smaller video (HEVC)", true, draft.config.hevc);
             }
             SOUND => {
+                self.switch(GameOnly, "Game sound only", true, draft.config.game_only);
                 self.switch(Mic, "Record microphone", true, draft.config.mic);
+                self.stepper(MicDevice, "Microphone", &draft);
                 self.slider(MicVolume, "Microphone volume", &draft, None);
+                self.switch(MicFile, "Separate microphone file", draft.config.mic, draft.config.mic && draft.config.mic_file);
+                self.slider(OwnVolume, "Crust's own sounds", &draft, None);
             }
             HOTKEYS => {
                 self.link(RecordKey, "Start or stop recording", &draft.label(RecordKey));
@@ -889,6 +941,9 @@ impl Form {
         if page == CLIPS {
             for n in 0..self.clips.borrow().len() {
                 items.extend([Play(n), ForDiscord(n), Delete(n)].map(|i| (i, at.area(i))));
+                if self.copies.borrow().get(n) == Some(&true) {
+                    items.push((DeleteCopy(n), at.area(DeleteCopy(n))));
+                }
             }
         }
         items
@@ -898,12 +953,21 @@ impl Form {
         let clips = HEADER_HEIGHT..self.layout().bottom();
         // The last one, because the icons are on top of their card.
         self.items().into_iter().rfind(|(i, [l, t, r, b])| {
-            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Play(_) | ForDiscord(_) | Delete(_)) || clips.contains(&y))
+            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
         })
+    }
+
+    fn look_for_microphones(&self) {
+        self.draft.borrow_mut().microphones = crate::audio::microphones().unwrap_or_default();
+    }
+
+    fn look_for_copies(&self) {
+        self.copies.replace(self.clips.borrow().iter().map(|c| crate::small::copy_name(c).exists()).collect());
     }
 
     fn look_for_clips(&self) {
         self.clips.replace(crate::small::clips(&self.original.output));
+        self.look_for_copies();
         // The list may have moved.
         self.deleting.set(None);
         self.scroll_to(self.scroll.get());
@@ -1007,13 +1071,13 @@ impl Form {
             self.deleting.set(None);
         }
         match hit {
-            Some((item @ (Length | Bitrate | MicVolume), _)) => {
+            Some((item @ (Length | Bitrate | MicVolume | OwnVolume), _)) => {
                 self.dragging.set(Some(item));
                 let track = self.layout().track(item);
                 self.draft.borrow_mut().slide(item, x, track);
                 unsafe { SetCapture(self.window) };
             }
-            Some((item @ (Quality | Resolution | Rate | Storage), [l, _, r, _])) => {
+            Some((item @ (Quality | Resolution | Rate | Storage | MicDevice), [l, _, r, _])) => {
                 self.draft.borrow_mut().step(item, x > (l + r) / 2);
             }
             Some((item, _)) => self.press(item),
@@ -1029,6 +1093,10 @@ impl Form {
         }
         let hover = self.hit((x, y)).map(|h| h.0);
         if self.hover.replace(hover) != hover {
+            if self.page.get() == CLIPS {
+                // One may have been finished meanwhile.
+                self.look_for_copies();
+            }
             self.redraw();
         }
         // Asks for WM_MOUSELEAVE.
@@ -1037,8 +1105,13 @@ impl Form {
     }
 
     fn mouse_up(&self) {
-        if self.dragging.take().is_some() {
+        if let Some(item) = self.dragging.take() {
             let _ = unsafe { ReleaseCapture() };
+            if item == OwnVolume {
+                // Lets the user hear how loud it is now.
+                let volume = self.draft.borrow().config.own_volume;
+                std::thread::spawn(move || crate::sound::play(crate::sound::SAVED, volume));
+            }
         }
     }
 
@@ -1048,15 +1121,28 @@ impl Form {
         match item {
             Delete(n) if deleting == Some(n) => {
                 let clip = self.clips.borrow()[n].clone();
-                *self.error.borrow_mut() = recycle(self.window, &clip).err().unwrap_or_default();
+                let [game, microphone] = crate::mp4::part_names(&clip);
+                let files = [clip.clone(), crate::small::copy_name(&clip), game, microphone];
+                *self.error.borrow_mut() = recycle(self.window, &files).err().unwrap_or_default();
                 self.look_for_clips();
                 self.focus.set(None);
             }
             Delete(n) => self.deleting.set(Some(n)),
+            // No need to ask, because another one can be made.
+            DeleteCopy(n) => {
+                let copy = crate::small::copy_name(&self.clips.borrow()[n]);
+                *self.error.borrow_mut() = recycle(self.window, &[copy]).err().unwrap_or_default();
+                self.look_for_copies();
+                self.hover.set(None);
+                self.focus.set(None);
+            }
             Close | Cancel => self.close(false),
             Save => self.save(),
             Page(n) => {
                 self.page.set(n);
+                if n == SOUND {
+                    self.look_for_microphones();
+                }
                 if n == CLIPS {
                     self.scroll.set(0);
                     self.look_for_clips();
@@ -1111,7 +1197,7 @@ impl Form {
                 };
                 self.focus.set(Some(items[at]));
                 self.keyboard.set(true);
-                if let item @ (Play(_) | ForDiscord(_) | Delete(_)) = items[at] {
+                if let item @ (Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) = items[at] {
                     // Scrolls to it.
                     let layout = self.layout();
                     let [_, t, _, b] = layout.area(item);
@@ -1119,10 +1205,10 @@ impl Form {
                     self.scroll_to(layout.scroll + by);
                 }
             }
-            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Resolution | Rate | Bitrate | MicVolume | Storage))) => {
+            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Resolution | Rate | Bitrate | MicVolume | OwnVolume | MicDevice | Storage))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | Mic | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Play(_) | ForDiscord(_) | Delete(_) | Folder | Cancel | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | GameOnly | Mic | MicFile | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) => return self.save(),
@@ -1226,10 +1312,10 @@ impl Form {
     }
 }
 
-/// Moves a clip and its Discord copy to the Recycle Bin. Windows asks first if the drive has none.
-fn recycle(owner: HWND, clip: &Path) -> std::result::Result<(), String> {
+/// Moves the files that are there to the Recycle Bin. Windows asks first if the drive has none.
+fn recycle(owner: HWND, wanted: &[PathBuf]) -> std::result::Result<(), String> {
     let mut files = Vec::new();
-    for file in [clip.to_path_buf(), crate::small::copy_name(clip)].iter().filter(|f| f.exists()) {
+    for file in wanted.iter().filter(|f| f.exists()) {
         files.extend(file.as_os_str().encode_wide());
         files.push(0);
     }
@@ -1245,8 +1331,8 @@ fn recycle(owner: HWND, clip: &Path) -> std::result::Result<(), String> {
         ..Default::default()
     };
     let result = unsafe { SHFileOperationW(&mut job) };
-    if result != 0 && !job.fAnyOperationsAborted.as_bool() && clip.exists() {
-        return Err("Could not delete the clip. Close it in other apps and try again.".into());
+    if result != 0 && !job.fAnyOperationsAborted.as_bool() && wanted[0].exists() {
+        return Err("Could not delete it. Close it in other apps and try again.".into());
     }
     Ok(())
 }
@@ -1295,6 +1381,11 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         WM_ACTIVATE => {
             let active = wparam.0 & 0xFFFF != 0;
             (f.on_active)(active);
+            // A microphone may have been plugged in meanwhile.
+            if active && f.page.get() == SOUND {
+                f.look_for_microphones();
+                f.redraw();
+            }
             // A clip may have been saved or deleted meanwhile.
             if active && f.page.get() == CLIPS {
                 f.look_for_clips();
@@ -1384,8 +1475,12 @@ mod tests {
             stretch: true,
             hevc: false,
             drive: false,
+            game_only: false,
             mic: false,
             mic_volume: 100,
+            mic_device: String::new(),
+            mic_file: false,
+            own_volume: 100,
             save_key: key(0x46),
             record_key: key(0x78),
             on_off_key: key(0x77),
@@ -1455,6 +1550,24 @@ mod tests {
     }
 
     #[test]
+    fn microphones_start_with_the_windows_default() {
+        let mut d = draft();
+        d.microphones = vec![("1".into(), "One".into()), ("2".into(), "Two".into())];
+        d.step(MicDevice, true);
+        assert_eq!(d.label(MicDevice), "Windows default", "the microphone is off");
+        d.config.mic = true;
+        let names = [true, true, true, false, false, false].map(|up| {
+            d.step(MicDevice, up);
+            d.label(MicDevice)
+        });
+        assert_eq!(names, ["One", "Two", "Two", "One", "Windows default", "Windows default"]);
+        d.config.mic_device = "gone".into();
+        assert_eq!(d.label(MicDevice), "Not plugged in");
+        d.step(MicDevice, true);
+        assert_eq!(d.label(MicDevice), "One");
+    }
+
+    #[test]
     fn microphone_volume_needs_the_microphone_on() {
         let mut d = draft();
         d.slide(MicVolume, 9999, (0, 100));
@@ -1465,6 +1578,10 @@ mod tests {
         assert_eq!(d.label(MicVolume), "300%");
         d.slide(MicVolume, 0, (0, 100));
         assert_eq!(d.label(MicVolume), "0%");
+        d.slide(OwnVolume, 52, (0, 100));
+        assert_eq!(d.label(OwnVolume), "50%");
+        d.slide(OwnVolume, 0, (0, 100));
+        assert_eq!(d.label(OwnVolume), "Off");
     }
 
     #[test]
@@ -1473,7 +1590,7 @@ mod tests {
             let at = Layout { width, height, ..NORMAL };
             let mut items: Vec<_> = ITEMS.iter().map(|(i, p, _)| (*i, *p, at.area(*i))).collect();
             // The icons are on top of their own card, so the cards are checked apart.
-            items.extend((0..6).flat_map(|n| [ForDiscord(n), Delete(n)]).map(|i| (i, ALL + 1, at.area(i))));
+            items.extend((0..6).flat_map(|n| [ForDiscord(n), Delete(n), DeleteCopy(n)]).map(|i| (i, ALL + 1, at.area(i))));
             items.extend((0..6).map(|n| (Play(n), ALL + 2, at.area(Play(n)))));
             for (n, (a, page, [l, t, r, b])) in items.iter().enumerate() {
                 assert!(*l >= 0 && *t >= 0 && l < r && t < b && *r <= width && (*page > ALL || *b <= height), "{a:?}");

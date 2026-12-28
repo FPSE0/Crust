@@ -29,8 +29,12 @@ pub const ON: Sound = Sound { notes: &[0, 7], volume: 0.2 };
 pub const OFF: Sound = Sound { notes: &[7, 0], volume: 0.2 };
 pub const PROBLEM: Sound = Sound { notes: &[1, 0, 1, 0], volume: 0.3 };
 
-/// Returns when the sound has faded out.
-pub fn play(sound: Sound) {
+/// Returns when the sound has faded out. `volume` is in percent.
+pub fn play(mut sound: Sound, volume: u32) {
+    if volume == 0 {
+        return;
+    }
+    sound.volume *= volume as f32 / 100.0;
     let file = wav(&samples(&sound));
     let _ = unsafe { PlaySoundW(PCWSTR(file.as_ptr() as _), None, SND_MEMORY | SND_SYNC | SND_NODEFAULT) };
 }
@@ -71,7 +75,7 @@ fn samples(sound: &Sound) -> Vec<i16> {
     all.iter().map(|v| (v / peak * sound.volume * i16::MAX as f32) as i16).collect()
 }
 /// A 16-bit mono WAV file in memory.
-fn wav(samples: &[i16]) -> Vec<u8> {
+pub fn wav(samples: &[i16]) -> Vec<u8> {
     let size = samples.len() as u32 * 2;
     let mut file = Vec::with_capacity(44 + size as usize);
     file.extend_from_slice(b"RIFF");

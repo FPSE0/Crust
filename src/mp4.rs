@@ -1,5 +1,5 @@
-use crate::audio::{BLOCK, RATE};
-use crate::buffer::{Event, Packet, SECOND, Snapshot, VideoFormat};
+use crate::audio::{BLOCK, RATE, mix};
+use crate::buffer::{Event, Packet, SECOND, Snapshot, Sound, VideoFormat};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use windows::Win32::Media::MediaFoundation::*;
@@ -10,11 +10,14 @@ pub struct Mp4Writer {
     writer: IMFSinkWriter,
     video: u32,
     audio: u32,
+    /// If the microphone is kept apart: files with only the sound of the PC and only the microphone.
+    /// They are not tracks of the video, because Windows plays only the last one and CapCut may show only the first.
+    parts: Vec<(IMFSinkWriter, u32)>,
     frame: i64,
     /// Time of the first keyframe, which becomes 0 in the file.
     base: Option<i64>,
     /// Sound that arrived before the first keyframe did.
-    early_audio: Vec<Packet>,
+    early_audio: Vec<Sound>,
 }
 
 pub fn pack(high: u32, low: u32) -> u64 {
@@ -55,8 +58,37 @@ pub fn sample(time: i64, duration: i64, key: bool, data: &[u8]) -> Result<IMFSam
     }
 }
 
+/// Adds a sound track, compressed on the way in.
+unsafe fn add_sound(writer: &IMFSinkWriter) -> Result<u32> {
+    let audio_type = |subtype, bytes_per_second| -> Result<IMFMediaType> {
+        unsafe {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+            t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
+            t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second)?;
+            Ok(t)
+        }
+    };
+    unsafe {
+        let track = writer.AddStream(&audio_type(&MFAudioFormat_AAC, 24_000)?)?;
+        let pcm = audio_type(&MFAudioFormat_PCM, (RATE * BLOCK) as u32)?;
+        pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, BLOCK as u32)?;
+        writer.SetInputMediaType(track, &pcm, None)?;
+        Ok(track)
+    }
+}
+
+/// The files with only the sound of the PC and only the microphone, next to a clip.
+pub fn part_names(clip: &Path) -> [PathBuf; 2] {
+    let name = clip.file_stem().unwrap_or_default().to_string_lossy();
+    ["Game", "Microphone"].map(|part| clip.with_file_name(format!("{name} {part}.m4a")))
+}
+
 impl Mp4Writer {
-    pub fn new(path: &Path, f: &VideoFormat) -> Result<Self> {
+    pub fn new(path: &Path, f: &VideoFormat, apart: bool) -> Result<Self> {
         unsafe {
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 1)?;
@@ -73,23 +105,17 @@ impl Mp4Writer {
             let video = writer.AddStream(&kind)?;
             writer.SetInputMediaType(video, &kind, None)?;
 
-            let audio_type = |subtype, bytes_per_second| -> Result<IMFMediaType> {
-                let t = MFCreateMediaType()?;
-                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-                t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
-                t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
-                t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second)?;
-                Ok(t)
-            };
-            let audio = writer.AddStream(&audio_type(&MFAudioFormat_AAC, 24_000)?)?;
-            let pcm = audio_type(&MFAudioFormat_PCM, (RATE * BLOCK) as u32)?;
-            pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, BLOCK as u32)?;
-            writer.SetInputMediaType(audio, &pcm, None)?;
+            let audio = add_sound(&writer)?;
+            let mut parts = Vec::new();
+            for part in part_names(path).into_iter().filter(|_| apart) {
+                let writer = MFCreateSinkWriterFromURL(&HSTRING::from(part.as_path()), None, &attributes)?;
+                let track = add_sound(&writer)?;
+                writer.BeginWriting()?;
+                parts.push((writer, track));
+            }
 
             writer.BeginWriting()?;
-            Ok(Mp4Writer { writer, video, audio, frame: SECOND / f.fps as i64, base: None, early_audio: Vec::new() })
+            Ok(Mp4Writer { writer, video, audio, parts, frame: SECOND / f.fps as i64, base: None, early_audio: Vec::new() })
         }
     }
 
@@ -108,24 +134,39 @@ impl Mp4Writer {
         self.write(self.video, p.pts - base, self.frame, p.key, &p.data)
     }
 
-    pub fn write_audio(&mut self, p: &Packet) -> Result<()> {
+    pub fn write_audio(&mut self, s: &Sound) -> Result<()> {
         let Some(base) = self.base else {
-            self.early_audio.push(p.clone());
+            self.early_audio.push(s.clone());
             return Ok(());
         };
-        // Cut off sound from before the first frame.
-        let early = ((base - p.pts).max(0) * RATE / SECOND * BLOCK) as usize;
-        if early >= p.data.len() {
-            return Ok(());
+        let (pc, Some(mic)) = s else { return write_sound(&self.writer, self.audio, base, &s.0) };
+        write_sound(&self.writer, self.audio, base, &mix(pc.clone(), &mut [mic.clone()].into(), 100))?;
+        for ((writer, track), p) in self.parts.iter().zip([pc, mic]) {
+            write_sound(writer, *track, base, p)?;
         }
-        let data = &p.data[early..];
-        let duration = data.len() as i64 / BLOCK * SECOND / RATE;
-        self.write(self.audio, (p.pts - base).max(0), duration, false, data)
+        Ok(())
     }
 
     pub fn finish(self) -> Result<()> {
+        for (writer, _) in &self.parts {
+            // The clip itself matters more.
+            if let Err(e) = unsafe { writer.Finalize() } {
+                crate::log(&format!("Sound file: {}", e.message()));
+            }
+        }
         unsafe { self.writer.Finalize() }
     }
+}
+
+fn write_sound(writer: &IMFSinkWriter, track: u32, base: i64, p: &Packet) -> Result<()> {
+    // Cut off sound from before the first frame.
+    let early = ((base - p.pts).max(0) * RATE / SECOND * BLOCK) as usize;
+    if early >= p.data.len() {
+        return Ok(());
+    }
+    let data = &p.data[early..];
+    let duration = data.len() as i64 / BLOCK * SECOND / RATE;
+    unsafe { writer.WriteSample(track, &sample((p.pts - base).max(0), duration, false, data)?) }
 }
 
 /// `<folder>\<kind> 2026-12-27 18-30-05.mp4`, with a number added if that name is taken.
@@ -148,11 +189,11 @@ pub fn new_path(folder: &Path, kind: &str) -> std::io::Result<PathBuf> {
 pub fn save_replay(folder: &Path, kind: &str, s: Snapshot) -> std::result::Result<PathBuf, String> {
     let path = new_path(folder, kind).map_err(|e| e.to_string())?;
     let write = || -> Result<()> {
-        let mut w = Mp4Writer::new(&path, &s.format)?;
+        let mut w = Mp4Writer::new(&path, &s.format, s.apart)?;
         let mut audio = s.audio.iter().peekable();
         for v in &s.video {
             w.write_video(&v.load()?)?;
-            while let Some(a) = audio.next_if(|a| a.pts <= v.pts) {
+            while let Some(a) = audio.next_if(|a| a.0.pts <= v.pts) {
                 w.write_audio(a)?;
             }
         }
@@ -169,12 +210,12 @@ pub fn record(folder: &Path, kind: &str, events: Receiver<Event>) -> std::result
     let text = |e: windows::core::Error| e.message().to_string();
     for event in events {
         match event {
-            Event::Format(f) => {
+            Event::Format(f, apart) => {
                 if let Some(w) = writer.take() {
                     w.finish().map_err(text)?;
                 }
                 let path = new_path(folder, kind).map_err(|e| e.to_string())?;
-                writer = Some(Mp4Writer::new(&path, &f).map_err(text)?);
+                writer = Some(Mp4Writer::new(&path, &f, apart).map_err(text)?);
                 files.push(path);
             }
             Event::Video(p) => {

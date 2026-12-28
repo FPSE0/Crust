@@ -165,7 +165,8 @@ impl App {
 
     /// Answers the key at once. The clip is safe from here on, but writing it can take seconds.
     fn saving(&self, text: &'static str) {
-        std::thread::spawn(|| sound::play(sound::SAVED));
+        let volume = self.config.own_volume;
+        std::thread::spawn(move || sound::play(sound::SAVED, volume));
         toast::show(text, ICON_ON, None);
     }
 
@@ -267,7 +268,8 @@ impl App {
         }
         // Some games hide everything on top of them, so there is a sound too. `saving` played the one for a clip.
         if !n.ok {
-            std::thread::spawn(|| sound::play(sound::PROBLEM));
+            let volume = self.config.own_volume;
+            std::thread::spawn(move || sound::play(sound::PROBLEM, volume));
         }
         let clip = n.ok.then(|| PathBuf::from(n.text.lines().next().unwrap_or_default()));
         toast::show(n.title, ICON_ON, clip);
@@ -536,7 +538,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         .map_err(text)?;
         let window = Window(hwnd);
 
-        let shared: Shared = Arc::new(Mutex::new(Buffer::new(config.replay_seconds)));
+        let shared: Shared = Arc::new(Mutex::new(Buffer::new(config.replay_seconds, config.mic && config.mic_file)));
         let tray_size = GetSystemMetrics(SM_CXSMICON);
         let app = App {
             window,
@@ -570,7 +572,6 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         let stop = Arc::new(AtomicBool::new(false));
         let mut workers = Vec::new();
         if on {
-            let mic = config.mic.then_some(config.mic_volume);
             if config.drive {
                 let (shared, stop, folder) = (shared.clone(), stop.clone(), config.output.clone());
                 workers.push(std::thread::spawn(move || {
@@ -585,7 +586,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
                 }));
             }
             workers.push(std::thread::spawn({
-                let (shared, stop) = (shared.clone(), stop.clone());
+                let (shared, stop, config) = (shared.clone(), stop.clone(), config.clone());
                 move || {
                     start_com();
                     video::run(&shared, &config, &stop, |e| {
@@ -602,7 +603,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
                 let stop = stop.clone();
                 move || {
                     start_com();
-                    audio::run(&shared, mic, &stop, |e| {
+                    audio::run(&shared, &config, &stop, |e| {
                         window.notify(Notice {
                             title: "Microphone problem",
                             text: e.into(),
@@ -637,7 +638,8 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
 fn start() -> std::result::Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.first().is_some_and(|a| a == "small") {
-        small::run(&config::load(&app_folder().join("config.txt"), false)?.output, arguments.get(1).map(Into::into));
+        let config = config::load(&app_folder().join("config.txt"), false)?;
+        small::run(&config.output, config.own_volume, arguments.get(1).map(Into::into));
         return Ok(());
     }
     let on = arguments.first().is_none_or(|a| a != "off");
@@ -676,7 +678,8 @@ fn start() -> std::result::Result<(), String> {
             }
             start_again(&[if on { "off" } else { "on" }, &SKIP.get().to_string()])?;
             let toast = if on { toast::show("Crust is off", ICON_OFF, None) } else { toast::show("Crust is on", ICON_ON, None) };
-            sound::play(if on { sound::OFF } else { sound::ON });
+            let volume = config::load(&app_folder().join("config.txt"), false).map_or(100, |c| c.own_volume);
+            sound::play(if on { sound::OFF } else { sound::ON }, volume);
             let _ = toast.join();
             return Ok(());
         }

@@ -27,7 +27,9 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Instant replay** of the last 5 seconds to 20 minutes, kept in RAM or on your drive
 - **Recording** for as long as you like
 - **Up to 4K and 144 FPS**, if your graphics card can keep up
-- **Game sound**, and your microphone if you want it
+- **Game sound**, and the microphone you pick if you want it
+- **Game sound only**: leaves voice chat apps and music out of the clip while a game is running
+- **Separate sound files** of the game and your microphone for editing, if you want them
 - **Copy for Discord**: one key makes a copy of the last clip that is under 20 MB. Paste it into a chat with Ctrl+V.
 - **Sorted by game**, each in its own folder
 - **All your clips in one place**: watch, copy or delete them right in the app

@@ -1,11 +1,19 @@
 use crate::buffer::{Packet, SECOND, Shared};
+use crate::config::Config;
+use crate::game::{self, Game};
 use crate::now;
 use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
-use windows::core::Result;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows::Win32::System::Variant::VT_BLOB;
+use windows::Win32::Foundation::{ERROR_TIMEOUT, PROPERTYKEY};
+use windows::core::{GUID, HRESULT, HSTRING, Interface, Ref, Result, implement_decl};
 
 /// Sound is kept as 48 kHz stereo 16-bit.
 pub const RATE: i64 = 48_000;
@@ -70,29 +78,39 @@ impl Timeline {
     }
 }
 
-/// Collects what the PC plays and mixes the microphone in, if `mic` gives a volume in percent.
-pub fn run(shared: &Shared, mic: Option<u32>, stop: &AtomicBool, report: impl Fn(&str)) {
-    let mut game = Track::new(eRender);
-    let mut voice = mic.map(|volume| (Track::new(eCapture), volume));
+/// Collects what the PC plays and the microphone, mixed or apart.
+pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(&str)) {
+    let mut game = Track::new(eRender, String::new());
+    game.game_only = config.game_only;
+    let mut voice = config.mic.then(|| Track::new(eCapture, config.mic_device.clone()));
+    if config.game_only {
+        // A busy game must not make this late, see `wait`.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
     while !stop.load(Ordering::Relaxed) {
-        // Windows keeps a second of sound, so collecting it rarely loses nothing and saves CPU.
-        std::thread::sleep(Duration::from_millis(100));
+        game.wait();
         if let Some(e) = game.poll() {
             crate::log(&format!("Sound: {e}"));
         }
-        if let Some(e) = voice.as_mut().and_then(|(v, _)| v.poll()) {
+        if let Some(e) = voice.as_mut().and_then(Track::poll) {
             report(&format!("Check that it is plugged in and that Windows lets apps use it. {e}"));
         }
         while let Some(p) = game.packets.front() {
             // The microphone may arrive a little later than the game's sound.
-            if voice.as_ref().is_some_and(|(v, _)| end(p) > v.timeline.next()) {
+            if voice.as_ref().is_some_and(|v| end(p) > v.timeline.next()) {
                 break;
             }
-            let mut p = game.packets.pop_front().unwrap();
-            if let Some((v, volume)) = &mut voice {
-                p = mix(p, &mut v.packets, *volume);
-            }
-            shared.lock().unwrap().push_audio(p);
+            let p = game.packets.pop_front().unwrap();
+            let sound = match &mut voice {
+                None => (p, None),
+                Some(v) if config.mic_file => {
+                    let silence = Packet { data: vec![0; p.data.len()].into(), ..p };
+                    let mic = mix(silence, &mut v.packets, config.mic_volume);
+                    (p, Some(mic))
+                }
+                Some(v) => (mix(p, &mut v.packets, config.mic_volume), None),
+            };
+            shared.lock().unwrap().push_audio(sound);
         }
     }
 }
@@ -102,7 +120,7 @@ fn end(p: &Packet) -> i64 {
 }
 
 /// Adds the microphone to a piece of game sound, and drops the microphone packets that are used up.
-fn mix(game: Packet, mic: &mut VecDeque<Packet>, volume: u32) -> Packet {
+pub fn mix(game: Packet, mic: &mut VecDeque<Packet>, volume: u32) -> Packet {
     let mut data = game.data.to_vec();
     for m in mic.iter() {
         let late = ((m.pts - game.pts) * RATE + SECOND / 2).div_euclid(SECOND) * BLOCK;
@@ -123,9 +141,14 @@ fn mix(game: Packet, mic: &mut VecDeque<Packet>, volume: u32) -> Packet {
     Packet { data: data.into(), ..game }
 }
 
-/// The sound of one default device, without holes, whatever happens to the device.
+/// The sound of one device, without holes, whatever happens to the device.
 struct Track {
     kind: EDataFlow,
+    /// The id of a device, or empty for the default one.
+    wanted: String,
+    /// Records only the game instead of the device, as long as one is running.
+    game_only: bool,
+    game: Option<Game>,
     timeline: Timeline,
     packets: VecDeque<Packet>,
     devices: Option<IMMDeviceEnumerator>,
@@ -135,15 +158,31 @@ struct Track {
 }
 
 impl Track {
-    fn new(kind: EDataFlow) -> Self {
+    fn new(kind: EDataFlow, wanted: String) -> Self {
         Track {
             kind,
+            wanted,
+            game_only: false,
+            game: None,
             timeline: Timeline { start: now(), frames: 0 },
             packets: VecDeque::new(),
             devices: None,
             device: None,
             polls: 0,
             last_error: String::new(),
+        }
+    }
+
+    /// Waits 100 ms. Windows keeps a second of sound, so collecting it rarely loses nothing and saves CPU,
+    /// but of a single app it only keeps 30 ms.
+    fn wait(&mut self) {
+        if self.game.is_none() {
+            return std::thread::sleep(Duration::from_millis(100));
+        }
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(10));
+            // `poll` gets the same error and handles it.
+            let _ = self.collect();
         }
     }
 
@@ -162,18 +201,38 @@ impl Track {
     }
 
     fn read(&mut self) -> Result<()> {
-        // Once a second, follow the user to another default device.
+        // Once a second, follow the user to another device.
         let check = self.polls % 10 == 0;
         self.polls += 1;
         if check {
             if self.devices.is_none() {
                 self.devices = Some(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? });
             }
-            let (device, id) = default_device(self.devices.as_ref().unwrap(), self.kind)?;
+            if self.game_only {
+                self.game = game::current().or(self.game.take().filter(Game::is_running));
+            }
+            if let Some(game) = self.game {
+                let id = format!("game {}", game.process);
+                if self.device.as_ref().is_none_or(|d| d.id != id) {
+                    let everything = |e: windows::core::Error| {
+                        // Windows before 2020 can't do it. All sound is better than none.
+                        crate::log(&format!("Game sound only: {}", e.message()));
+                        let (device, _) = find_device(self.devices.as_ref().unwrap(), self.kind, "")?;
+                        Device::open(&device, id.clone(), self.kind)
+                    };
+                    self.device = Some(Device::of_process(game.process, id.clone()).or_else(everything)?);
+                }
+                return self.collect();
+            }
+            let (device, id) = find_device(self.devices.as_ref().unwrap(), self.kind, &self.wanted)?;
             if self.device.as_ref().is_none_or(|d| d.id != id) {
                 self.device = Some(Device::open(&device, id, self.kind)?);
             }
         }
+        self.collect()
+    }
+
+    fn collect(&mut self) -> Result<()> {
         match &mut self.device {
             Some(d) => d.read(&mut self.timeline, &mut |p| self.packets.push_back(p)),
             None => Ok(()),
@@ -181,14 +240,50 @@ impl Track {
     }
 }
 
-fn default_device(devices: &IMMDeviceEnumerator, kind: EDataFlow) -> Result<(IMMDevice, String)> {
+/// The wanted device, or the default one while that is not plugged in.
+fn find_device(devices: &IMMDeviceEnumerator, kind: EDataFlow, wanted: &str) -> Result<(IMMDevice, String)> {
     unsafe {
+        if !wanted.is_empty()
+            && let Ok(device) = devices.GetDevice(&HSTRING::from(wanted))
+            && device.GetState()? == DEVICE_STATE_ACTIVE
+        {
+            return Ok((device, wanted.into()));
+        }
         let device = devices.GetDefaultAudioEndpoint(kind, eConsole)?;
+        let id = id_of(&device)?;
+        Ok((device, id))
+    }
+}
+
+fn id_of(device: &IMMDevice) -> Result<String> {
+    unsafe {
         let id = device.GetId()?;
         let text = id.to_string().unwrap_or_default();
         CoTaskMemFree(Some(id.0 as _));
-        Ok((device, text))
+        Ok(text)
     }
+}
+
+/// The id and name of every microphone that is plugged in.
+pub fn microphones() -> Result<Vec<(String, String)>> {
+    // PKEY_Device_FriendlyName
+    const NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let list = devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        (0..list.GetCount()?)
+            .map(|n| {
+                let device = list.Item(n)?;
+                let name = device.OpenPropertyStore(STGM_READ)?.GetValue(&NAME)?.to_string();
+                Ok((id_of(&device)?, short_name(&name).into()))
+            })
+            .collect()
+    }
+}
+
+/// "Microphone (USB Audio)" is just "USB Audio" in a list of microphones.
+fn short_name(name: &str) -> &str {
+    name.strip_prefix("Microphone (").and_then(|n| n.strip_suffix(')')).unwrap_or(name)
 }
 
 struct Device {
@@ -200,8 +295,41 @@ struct Device {
 
 impl Device {
     fn open(device: &IMMDevice, id: String, kind: EDataFlow) -> Result<Self> {
+        Self::start(unsafe { device.Activate(CLSCTX_ALL, None)? }, id, kind == eRender)
+    }
+
+    /// Records one app and everything it started. Windows does this itself, so the app is not touched.
+    fn of_process(process: u32, id: String) -> Result<Self> {
+        let mut wanted = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: process,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+        // Never dropped, because that would free `wanted`.
+        let mut blob = ManuallyDrop::new(PROPVARIANT::default());
+        let (done, answer) = mpsc::channel();
         unsafe {
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let inner = &mut *blob.Anonymous.Anonymous;
+            inner.vt = VT_BLOB;
+            inner.Anonymous.blob = BLOB { cbSize: size_of_val(&wanted) as u32, pBlobData: &raw mut wanted as _ };
+            let handler: IActivateAudioInterfaceCompletionHandler = Activated(done).into();
+            let work = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*blob), &handler)?;
+            if answer.recv_timeout(Duration::from_secs(2)).is_err() {
+                return Err(ERROR_TIMEOUT.into());
+            }
+            let (mut result, mut client) = (HRESULT(0), None);
+            work.GetActivateResult(&mut result, &mut client)?;
+            result.ok()?;
+            Self::start(client.ok_or(ERROR_TIMEOUT)?.cast()?, id, true)
+        }
+    }
+
+    fn start(client: IAudioClient, id: String, loopback: bool) -> Result<Self> {
+        unsafe {
             let format = WAVEFORMATEX {
                 wFormatTag: 1, // PCM
                 nChannels: 2,
@@ -212,7 +340,7 @@ impl Device {
                 cbSize: 0,
             };
             // Loopback records what a speaker plays. A microphone is recorded directly.
-            let loopback = if kind == eRender { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+            let loopback = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
             let flags = loopback | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, SECOND, 0, &format, None)?;
             let source = client.GetService()?;
@@ -241,6 +369,20 @@ impl Device {
             }
             Ok(())
         }
+    }
+}
+
+/// Tells the waiting thread that Windows is done.
+struct Activated(mpsc::Sender<()>);
+
+implement_decl! {
+    impl Activated as Activated_Impl: [IActivateAudioInterfaceCompletionHandler]
+}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        let _ = self.0.send(());
+        Ok(())
     }
 }
 
@@ -295,6 +437,82 @@ mod tests {
         assert_eq!(second.data.len(), 1920);
         let loud = |volume| left(&mix(sound(0, 480, 10), &mut VecDeque::from([sound(0, 480, -100)]), volume), 5);
         assert_eq!([0, 50, 300].map(loud), [10, -40, -290]);
+    }
+
+    #[test]
+    fn microphone_names_are_short() {
+        assert_eq!(short_name("Microphone (NVIDIA Broadcast)"), "NVIDIA Broadcast");
+        assert_eq!(short_name("Line In (Realtek)"), "Line In (Realtek)");
+        assert_eq!(short_name("Microphone"), "Microphone");
+    }
+
+    /// Plays two very quiet tones from two other processes and records only one of them.
+    #[test]
+    #[ignore]
+    fn only_the_game_is_heard() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let folder = std::env::temp_dir().join(format!("crust-tones-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut apps = [500.0f64, 800.0].map(|hz| {
+            let tone: Vec<i16> = (0..44_100 * 8).map(|i| ((i as f64 / 44_100.0 * hz * std::f64::consts::TAU).sin() * 200.0) as i16).collect();
+            let file = folder.join(format!("{hz}.wav"));
+            std::fs::write(&file, crate::sound::wav(&tone)).unwrap();
+            let play = format!("(New-Object Media.SoundPlayer '{}').PlaySync()", file.display());
+            std::process::Command::new("powershell").args(["-NoProfile", "-Command", &play]).spawn().unwrap()
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        let record = |game: Option<Game>| {
+            let mut track = Track::new(eRender, String::new());
+            track.game = game;
+            for _ in 0..22 {
+                track.wait();
+                assert_eq!(track.poll(), None);
+            }
+            // The first moment is silence, until the device is open.
+            let sound: Vec<u8> = track.packets.iter().flat_map(|p| p.data.iter().copied()).skip(RATE as usize / 5 * 4).collect();
+            let left: Vec<f64> = sound.chunks_exact(4).map(|c| i16::from_le_bytes([c[0], c[1]]) as f64).collect();
+            // How loud a tone is.
+            let loud = |hz: f64| {
+                let (mut a, mut b) = (0.0, 0.0);
+                for (i, v) in left.iter().enumerate() {
+                    let (sin, cos) = (i as f64 / RATE as f64 * hz * std::f64::consts::TAU).sin_cos();
+                    (a, b) = (a + v * sin, b + v * cos);
+                }
+                a.hypot(b) * 2.0 / left.len() as f64
+            };
+            println!("{} ms, 500 Hz {:.1}, 800 Hz {:.1}", left.len() * 1000 / RATE as usize, loud(500.0), loud(800.0));
+            (loud(500.0), loud(800.0))
+        };
+        let (wanted, other) = record(Some(Game::of(apps[0].id())));
+        let (one, two) = record(None);
+        for app in &mut apps {
+            let _ = app.kill();
+            let _ = app.wait();
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+        // Lost pieces would make it quieter than the 200 it is played at.
+        assert!(wanted > 180.0 && other < 2.0);
+        assert!(one > 100.0 && two > 100.0, "everything is heard without it");
+    }
+
+    /// Needs a PC with a microphone. It opens each one for a moment and keeps nothing.
+    #[test]
+    #[ignore]
+    fn the_chosen_microphone_is_used() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let opened = |wanted: &str| {
+            let mut track = Track::new(eCapture, wanted.into());
+            assert_eq!(track.poll(), None);
+            track.device.as_ref().unwrap().id.clone()
+        };
+        let normal = opened("");
+        let list = microphones().unwrap();
+        assert!(list.iter().any(|m| m.0 == normal));
+        for (id, name) in list {
+            println!("{name}");
+            assert_eq!(opened(&id), id);
+        }
+        assert_eq!(opened("{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}"), normal, "unplugged");
     }
 
     #[test]
