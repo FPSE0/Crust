@@ -8,6 +8,9 @@ Press a key and the last minute of your game is saved. One small file, no accoun
 
 **Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
 
+- **About 117x less RAM than NVIDIA's instant replay when both are turned off** (1.3 MB against 152 MB, on our PC)
+- **About 7x lighter on average** than NVIDIA, Medal and Outplayed, RAM and CPU together (a rough number, about 1.8x against NVIDIA alone)
+
 Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language it is written in. We shortened it to **Crust**.
 
 ![The settings window](docs/settings.png)
@@ -68,6 +71,7 @@ The CPU and FPS numbers are from a slightly older version. Your PC and game will
 
 - Crust and NVIDIA both held about 40 seconds of video here, with a slightly older version of Crust. A full 60 seconds in Crust is the 259 MB above.
 - The Medal and Outplayed numbers are only a rough guide. Ascent makes a clip app too, used another PC and game, and had both apps record full matches. Medal itself says it uses [100 to 400 MB](https://medal.tv/learn/low-cpu-game-recording).
+- The 7x is the average (geometric mean) of how many times less RAM and CPU Crust used than each app in this table: 1.8x for NVIDIA, 9.5x for Medal and 19x for Outplayed. It leans on Ascent's numbers and leaves out FPS.
 - We have not tested OBS or the Xbox Game Bar.
 - This is about RAM and CPU. On FPS, Crust lost less than NVIDIA facing a wall (2.6% against 3.7%) and more in a busier view (8.8% against 3.2%).
 
