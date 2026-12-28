@@ -8,6 +8,7 @@ mod encoder;
 mod game;
 mod mp4;
 mod nvidia;
+mod popup;
 mod scale;
 mod settings;
 mod small;
@@ -57,10 +58,12 @@ const SMALL: usize = 7;
 const UPDATE: usize = 8;
 /// The timer that gives back start-up memory.
 const TRIM: usize = 2;
-/// The timer that looks for a new version: soon after the start, then every hour, in case it was not possible before.
+/// The timer that looks for a new version: right after the start, then every hour, in case it was not possible before.
 const NEWS: usize = 3;
-const NEWS_FIRST: u32 = 60_000;
+const NEWS_FIRST: u32 = 2_000;
 const NEWS_AGAIN: u32 = 3_600_000;
+/// Opened by the user or by Windows, and not looked for a new version yet.
+static FRESH: AtomicBool = AtomicBool::new(false);
 
 // In icon/app.res.
 const ICON_ON: usize = 3;
@@ -197,7 +200,7 @@ impl App {
         self.write_in_background(move |window| {
             // Low priority, so writing the file does not disturb the game.
             unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             }
             window.notify(match mp4::save_replay(&folder, &kind, snapshot) {
                 Ok(p) => Notice { title: "Replay saved", text: p.display().to_string(), ok: true, recording_ended: false },
@@ -283,7 +286,7 @@ impl App {
             let volume = self.config.own_volume;
             std::thread::spawn(move || sound::play(sound::PROBLEM, volume));
         }
-        let clip = n.ok.then(|| toast::Click::Clip(n.text.lines().next().unwrap_or_default().into()));
+        let clip = n.ok.then(|| n.text.lines().next().unwrap_or_default().into());
         toast::show(n.title, ICON_ON, clip);
         // Windows keeps its own notification, so a problem can be read after the game.
         self.tray(NIM_MODIFY, (!n.ok).then_some(&n));
@@ -397,22 +400,31 @@ fn start_again(arguments: &[&str]) -> std::result::Result<(), String> {
     std::process::Command::new(app).args(arguments).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// Tells once a day about a new version. Never during a game.
+/// Tells about a new version at every start, and once a day while it keeps running. Never during a game.
 fn look_for_news() {
     let playing = game::current().is_some() || APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.playing().is_some()));
-    if playing || !update::is_due() {
+    let fresh = FRESH.load(Ordering::Relaxed);
+    if playing || !(fresh || update::is_due()) {
         return;
     }
-    std::thread::spawn(|| {
-        let Ok(found) = update::look() else { return };
-        if found.is_some() {
-            // One may have started meanwhile. Then it is told later.
-            if game::current().is_some() {
-                return;
-            }
-            toast::show("New version|Click to update", ICON_ON, Some(toast::Click::Update));
+    std::thread::spawn(move || {
+        // The internet may still be connecting when Windows has just started.
+        let tries = if fresh { 8 } else { 1 };
+        let Some(found) = (0..tries).find_map(|n| {
+            std::thread::sleep(std::time::Duration::from_secs(if n == 0 { 0 } else { 15 }));
+            update::look().ok()
+        }) else {
+            return;
+        };
+        // One may have started meanwhile. Then it is told later.
+        if found.is_some() && game::current().is_some() {
+            return;
         }
+        FRESH.store(false, Ordering::Relaxed);
         update::looked();
+        if let Some(release) = found {
+            popup::show(&release);
+        }
     });
 }
 
@@ -732,6 +744,8 @@ fn start() -> std::result::Result<(), String> {
     // Opened by the user, not turned on or off by the process before this one, which tells it by itself.
     let updated = arguments.get(2).is_some_and(|a| a == "updated");
     let mut opened = arguments.is_empty() || updated;
+    // Windows starts it with only "off". Turning it on or off gives two arguments.
+    FRESH.store(arguments.len() < 2, Ordering::Relaxed);
     if updated {
         toast::show("Crust is updated", if on { ICON_ON } else { ICON_OFF }, None);
         std::thread::spawn(update::clean_up);

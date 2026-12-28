@@ -43,6 +43,15 @@ fn primary_monitor() -> HMONITOR {
     unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }
 }
 
+fn refresh_rate() -> i32 {
+    unsafe {
+        let dc = GetDC(None);
+        let rate = GetDeviceCaps(Some(dc), VREFRESH);
+        ReleaseDC(None, dc);
+        rate
+    }
+}
+
 fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
     unsafe {
         let (device, context) = create_device()?;
@@ -66,10 +75,10 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
         let capture = pool.CreateCaptureSession(&item)?;
         // Hides the yellow border. Older Windows versions do not have this switch.
         let _ = capture.SetIsBorderRequired(false);
-        if fps > 60 {
-            // Windows hands over at most about 60 pictures a second unless asked. Older versions can't be asked.
-            let _ = capture.SetMinUpdateInterval(TimeSpan { duration: SECOND / fps as i64 / 2 });
-        }
+        // Windows waits 16.7 ms between pictures unless asked, rounded up to a whole refresh of the screen: at
+        // 144 Hz that is 48 a second. Half a frame never skips one, and costs nothing, because only one buffer
+        // is free per video frame. Older versions can't be asked.
+        let _ = capture.SetMinUpdateInterval(TimeSpan { duration: SECOND / fps as i64 / 2 });
         let _guard = CaptureGuard(&pool, &capture);
 
         let mut converter = Converter::new(&device, &context, size.Width as u32, size.Height as u32, width, height, config.stretch)?;
@@ -84,13 +93,27 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
         // once per video frame instead of twice, which leaves more of the GPU to the game.
         let mut picture: Option<Direct3D11CaptureFrame> = None;
         let mut have_format = false;
+        let screen = refresh_rate();
+        let (mut new, mut late, mut refused) = (0, 0, 0);
 
         while !stop.load(Ordering::Relaxed) {
             // If the PC fell behind, skip to the current frame instead of rushing through old ones.
-            frame = (frame + 1).max((now() - start) * fps as i64 / SECOND);
+            let next = (frame + 1).max((now() - start) * fps as i64 / SECOND);
+            late += next - frame - 1;
+            let minute = next / (60 * fps as i64) > frame / (60 * fps as i64);
+            frame = next;
+            if minute {
+                // Tells where a choppy video comes from: few new pictures in a moving game mean that the game itself was slow.
+                crate::log(&format!(
+                    "Last minute at {fps} FPS on a {screen} Hz screen: {} new pictures a second, {late} frames skipped because Crust ran late, {refused} because the encoder was busy",
+                    new / 60
+                ));
+                (new, late, refused) = (0, 0, 0);
+            }
             let pts = start + frame * SECOND / fps as i64;
             timer.wait_until(pts)?;
 
+            let mut is_new = false;
             for _ in 0..3 {
                 let Ok(f) = pool.TryGetNextFrame() else { break };
                 if f.ContentSize()? != size {
@@ -101,7 +124,9 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
                 if let Some(old) = picture.replace(f) {
                     old.Close()?;
                 }
+                is_new = true;
             }
+            new += is_new as i64;
 
             encoder.poll(|p| {
                 let mut buffer = shared.lock().unwrap();
@@ -119,7 +144,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
             // A still screen is encoded again, so the video keeps a constant frame rate for editors.
             if picture.is_some() {
                 // Windows hands over a picture taken right after the previous one was collected.
-                encoder.encode(&converter, pts - SECOND / fps as i64)?;
+                refused += !encoder.encode(&converter, pts - SECOND / fps as i64)? as i64;
             }
 
             if frame % fps as i64 == 0 {

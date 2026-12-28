@@ -581,7 +581,10 @@ pub fn open(
 pub fn show_update() {
     if let Some(f) = form() {
         f.page.set(APP);
-        f.update();
+        // A version that was found already waits for the user's click.
+        if !matches!(f.news.lock().unwrap().0, News::Ready(_)) {
+            f.update();
+        }
         f.redraw();
     }
 }
@@ -1319,7 +1322,16 @@ impl Form {
                 self.hover.set(None);
                 self.focus.set(None);
             }
-            Close | Cancel => self.close(),
+            Close => self.close(),
+            // Back to what is saved. The window stays open, like after saving.
+            Cancel => {
+                self.draft.borrow_mut().config = self.original.borrow().clone();
+                self.error.borrow_mut().clear();
+                self.news.lock().unwrap().1.clear();
+                // The button is gone now.
+                self.focus.set(None);
+                self.hover.set(None);
+            }
             Save => self.save(),
             Page(n) => {
                 self.page.set(n);

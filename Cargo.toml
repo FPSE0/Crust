@@ -1,6 +1,6 @@
 [package]
 name = "crust"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 description = "A very light instant replay and gameplay recorder for Windows"
 license = "MIT"

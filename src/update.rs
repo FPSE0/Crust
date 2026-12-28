@@ -1,4 +1,4 @@
-//! Looks on GitHub for a newer Crust and puts it in the place of this one. It looks once a day, and replaces it only when the user clicks.
+//! Looks on GitHub for a newer Crust and puts it in the place of this one. It looks at every start and once a day, and replaces it only when the user clicks.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Clone, PartialEq, Debug)]
 pub struct Release {
     pub version: String,
+    /// What is new, one line each.
+    pub changes: Vec<String>,
     sha256: String,
 }
 
@@ -37,6 +39,35 @@ fn field<'a>(json: &'a str, name: &str) -> Option<&'a str> {
     after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?.split('"').next()
 }
 
+/// The whole text with this name, with its quotes and line ends as they were written.
+fn long_field(json: &str, name: &str) -> Option<String> {
+    let after = &json[json.find(&format!("\"{name}\""))? + name.len() + 2..];
+    let mut rest = after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?.chars();
+    let mut text = String::new();
+    loop {
+        match rest.next()? {
+            '"' => return Some(text),
+            '\\' => match rest.next()? {
+                'n' => text.push('\n'),
+                'r' | 't' | 'b' | 'f' => text.push(' '),
+                'u' => {
+                    let code: String = rest.by_ref().take(4).collect();
+                    // Emoji take two of these, and are left out.
+                    text.extend(u32::from_str_radix(&code, 16).ok().and_then(char::from_u32));
+                }
+                c => text.push(c),
+            },
+            c => text.push(c),
+        }
+    }
+}
+
+/// The list in the text of a release, without the signs for bold and code. Short, so it fits on a small screen.
+fn changes(text: &str) -> Vec<String> {
+    let items = text.lines().filter_map(|l| l.trim().strip_prefix("- ").or(l.trim().strip_prefix("* ")));
+    items.take(6).map(|i| i.replace("**", "").replace(['`', '*'], "").trim().chars().filter(|c| !c.is_control()).take(160).collect()).collect()
+}
+
 fn numbers(version: &str) -> Option<[u32; 3]> {
     let parts: Option<Vec<u32>> = version.split('.').map(|n| n.parse().ok()).collect();
     parts?.try_into().ok()
@@ -51,7 +82,8 @@ fn read(json: &str, current: &str) -> Result<Option<Release>, String> {
     let file = json.split("\"name\"").find(|f| f.trim_start_matches([':', ' ']).starts_with(&format!("\"{FILE}\"")));
     let sha256 = file.and_then(|f| field(f, "digest")).and_then(|d| d.strip_prefix("sha256:"));
     let sha256 = sha256.ok_or_else(|| format!("{version} has no {FILE}"))?.to_lowercase();
-    Ok(Some(Release { version: version.into(), sha256 }))
+    let changes = changes(&long_field(json, "body").unwrap_or_default());
+    Ok(Some(Release { version: version.into(), changes, sha256 }))
 }
 
 /// Changed every time Crust has looked for a new version by itself.
@@ -143,7 +175,7 @@ mod tests {
                 {{"name": "Crust.exe","uploader":{{"login":"x"}},"digest":"sha256:BB"}}],"body":"\"tag_name\":\"v9.9.9\""}}"#
             )
         };
-        let found = Ok(Some(Release { version: "1.10.0".into(), sha256: "bb".into() }));
+        let found = Ok(Some(Release { version: "1.10.0".into(), changes: Vec::new(), sha256: "bb".into() }));
         assert_eq!(read(&json("v1.10.0"), "1.9.3"), found);
         assert_eq!(read(&json("v1.10.0"), "1.10.0"), Ok(None));
         assert_eq!(read(&json("v1.10.0"), "2.0.0"), Ok(None));
@@ -152,6 +184,16 @@ mod tests {
         }
         assert!(read(&json("v2.0.0").replace("Crust.exe", "other"), "1.0.0").is_err());
         assert!(read("Not found", "1.0.0").is_err());
+    }
+
+    #[test]
+    fn reads_what_changed() {
+        let json = r#"{"tag_name":"v2.0.0","assets":[],"body":"**New**\r\n\r\n- **Update \"button\"**: go to *App*, `x`\r\n* Caf\u00e9 \ud83d\ude00\r\n\r\nNew here? - no"}"#;
+        assert_eq!(changes(&long_field(json, "body").unwrap()), ["Update \"button\": go to App, x", "Café"]);
+        assert_eq!(long_field(r#"{"body":null}"#, "body"), None);
+        assert_eq!(long_field(r#"{"body":"cut of"#, "body"), None);
+        let long = format!("- {}\n", "é".repeat(500)).repeat(20);
+        assert!(changes(&long).len() == 6 && changes(&long)[0].chars().count() == 160);
     }
 
     #[test]

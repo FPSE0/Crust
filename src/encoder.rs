@@ -9,7 +9,10 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+use windows::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, NORMAL_PRIORITY_CLASS, SetPriorityClass, SetThreadPriority,
+    THREAD_PRIORITY_NORMAL,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{Error, GUID, Interface, Result};
 
@@ -160,6 +163,8 @@ impl Encoder {
             transform.SetInputType(0, &nv12, 0)?;
 
             let kind = if chip {
+                // The driver feeds the chip from its own threads. On a full CPU they came too late and frames were lost.
+                let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
                 // Hands out textures the encoder has finished with, so none is overwritten in use.
                 let mut raw = std::ptr::null_mut();
                 MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
@@ -173,6 +178,7 @@ impl Encoder {
                 Kind::Chip { events: transform.cast()?, textures, wanted: 0 }
             } else {
                 // Encoding takes real CPU time here, so this thread must not outrank the game.
+                let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                 Kind::Cpu(Cpu::new(device, &transform, width, height)?)
             };
@@ -214,19 +220,20 @@ impl Encoder {
         }
     }
 
-    pub fn encode(&mut self, converter: &Converter, pts: i64) -> Result<()> {
+    /// False when the encoder was too busy and the frame was dropped.
+    pub fn encode(&mut self, converter: &Converter, pts: i64) -> Result<bool> {
         let (textures, wanted) = match &mut self.kind {
             Kind::Chip { textures, wanted, .. } => (textures, wanted),
-            Kind::Cpu(cpu) => return cpu.encode(&self.transform, converter, pts, self.frame_time),
+            Kind::Cpu(cpu) => return cpu.encode(&self.transform, converter, pts, self.frame_time).map(|_| true),
         };
         // The GPU is swamped: drop this frame, never slow the game down by waiting.
         if *wanted == 0 {
-            return Ok(());
+            return Ok(false);
         }
         unsafe {
             let sample = match textures.AllocateSample() {
                 Ok(s) => s,
-                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(()),
+                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(false),
                 Err(e) => return Err(e),
             };
             let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
@@ -239,7 +246,7 @@ impl Encoder {
             self.transform.ProcessInput(0, &sample, 0)?;
         }
         *wanted -= 1;
-        Ok(())
+        Ok(true)
     }
 }
 

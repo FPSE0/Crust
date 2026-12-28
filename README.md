@@ -23,7 +23,7 @@ Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language
 
 Windows may say "Windows protected your PC", because Crust is new and not signed. If you trust it, click **More info**, then **Run anyway**. You can also read the code here and [build it yourself](BUILDING.md).
 
-**Updating:** Crust asks GitHub once a day if there is a new version, never during a game, and shows a small notification when there is one. Click it, or open the settings, go to *App* and click *Check for updates*. Nothing is downloaded before you click *Update*. Version 1.0.0 does not have that yet, so replace its `Crust.exe` with the new one. Your settings and clips stay.
+**Updating:** Crust asks GitHub if there is a new version when it starts and once a day, never during a game. When there is one, a small window shows what is new. Click *Update now*, or open the settings, go to *App* and click *Check for updates*. Nothing is downloaded before you click *Update*. Version 1.0.0 does not have that yet, so replace its `Crust.exe` with the new one. Your settings and clips stay.
 
 To remove Crust, turn off *Start with Windows* in the settings, quit it and delete the folder.
 
