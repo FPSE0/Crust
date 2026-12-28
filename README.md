@@ -6,6 +6,10 @@ A very light instant replay and gameplay recorder for Windows, written in Rust.
 
 Press a key and the last minute of your game is saved. One small file, no account, no ads, no watermark, and no code that goes online.
 
+**Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
+
+Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language it is written in. We shortened it to **Crust**.
+
 ![The settings window](docs/settings.png)
 
 ## Download
@@ -49,6 +53,20 @@ Measured in VALORANT on one PC (Ryzen 7 5800X, RTX 2060 Super, 1440p 60 FPS vide
 | FPS lost | 2.6% facing a wall, 8.8% in a busier view |
 
 The CPU and FPS numbers are from a slightly older version. Your PC and game will give different ones.
+
+### Compared with other recorders
+
+| | RAM in use | CPU | Measured by |
+|---|---|---|---|
+| **Crust** | **177 MB** | **0.14%** | us, in VALORANT |
+| NVIDIA instant replay | 231 MB | 0.34% | us, same PC and game |
+| Medal | 1,269 MB | 1.78% | [Ascent](https://www.ascent.gg/blog/ascent-vs-medal-vs-outplayed-cpu-ram-deadlock), in Deadlock |
+| Outplayed | 2,004 MB | 4.49% | [Ascent](https://www.ascent.gg/blog/ascent-vs-medal-vs-outplayed-cpu-ram-deadlock), in Deadlock |
+
+- Crust and NVIDIA both held about 40 seconds of video here, with a slightly older version of Crust. A full 60 seconds in Crust is the 259 MB above.
+- The Medal and Outplayed numbers are only a rough guide. Ascent makes a clip app too, used another PC and game, and had both apps record full matches. Medal itself says it uses [100 to 400 MB](https://medal.tv/learn/low-cpu-game-recording).
+- We have not tested OBS or the Xbox Game Bar.
+- This is about RAM and CPU. On FPS, Crust lost less than NVIDIA facing a wall (2.6% against 3.7%) and more in a busier view (8.8% against 3.2%).
 
 ## Good to know
 
