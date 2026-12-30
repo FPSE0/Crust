@@ -1,6 +1,6 @@
-<img src="icon/logo.png" width="96" alt="Crust logo">
+<p align="center"><img src="icon/logo.png" width="96" alt="Crust logo"></p>
 
-# Crust
+<h1 align="center">Crust</h1>
 
 A very light instant replay and gameplay recorder for Windows, written in Rust.
 
@@ -13,7 +13,7 @@ Press a key and the last minute of your game is saved. One small file, no accoun
 
 Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language it is written in. We shortened it to **Crust**.
 
-![The Recording page of the settings](docs/settings.png)
+![The Recording page of the settings](docs/recording.png)
 
 | Clips | Sound |
 |---|---|
