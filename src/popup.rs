@@ -200,7 +200,7 @@ impl Text {
     }
 }
 
-unsafe fn fill(graphics: *mut GpGraphics, [x, y, w, h]: [f32; 4], round: f32, (from, to): (u32, u32), across: bool) {
+pub unsafe fn fill(graphics: *mut GpGraphics, [x, y, w, h]: [f32; 4], round: f32, (from, to): (u32, u32), across: bool) {
     unsafe {
         let mut brush = std::ptr::null_mut();
         let (a, b) = if across { ((x - 1.0, y), (x + w + 1.0, y)) } else { ((x, y - 1.0), (x, y + h + 1.0)) };

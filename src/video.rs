@@ -444,6 +444,65 @@ mod tests {
         }
     }
 
+    /// Calm menus must not let the match after them go over the chosen bit rate. Needs a graphics card.
+    #[test]
+    #[ignore]
+    fn busy_scenes_stay_at_the_bit_rate() {
+        const SIZE: (u32, u32) = (2560, 1440);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+            for hevc in [false, true] {
+                let (device, context) = create_device().unwrap();
+                let mut converter = Converter::new(&device, &context, SIZE.0, SIZE.1, SIZE.0, SIZE.1, true).unwrap();
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: SIZE.0,
+                    Height: SIZE.1,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    ..Default::default()
+                };
+                let mut texture = None;
+                device.CreateTexture2D(&desc, None, Some(&mut texture)).unwrap();
+                let texture = texture.unwrap();
+                converter.set_input(&texture).unwrap();
+                // Noise that starts at another place in every busy frame, so nothing can be reused.
+                let mut seed = 1u32;
+                let noise: Vec<u32> = (0..SIZE.0 * (SIZE.1 + 64))
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        0xFF606060 + (seed >> 27) * 0x010101
+                    })
+                    .collect();
+                let mut encoder = Encoder::new(&device, Settings { width: SIZE.0, height: SIZE.1, fps: 60, bitrate: 28_000_000, hevc }).unwrap();
+                let wanted = encoder.bitrate as f64 / 1e6;
+                let (calm, busy) = (40, 15);
+                let mut seconds = vec![0; calm + busy + 1];
+                for i in 0..(calm + busy) as i64 * 60 {
+                    if i >= calm as i64 * 60 {
+                        let from = &noise[(i * 7919 % (SIZE.0 as i64 * 64)) as usize..];
+                        context.UpdateSubresource(&texture, 0, None, from.as_ptr() as _, SIZE.0 * 4, 0);
+                    }
+                    loop {
+                        encoder.poll(|p| seconds[(p.pts / SECOND) as usize] += p.data.len() * 8).unwrap();
+                        if encoder.encode(&converter, i * SECOND / 60).unwrap() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
+                }
+                let rates: Vec<_> = seconds.iter().map(|b| (*b as f64 / 1e6).round()).collect();
+                println!("hevc {hevc}, wanted {wanted} Mbps, each second: {:?}", &rates[calm - 2..]);
+                let average = seconds[calm..calm + busy - 1].iter().sum::<usize>() as f64 / 1e6 / (busy - 1) as f64;
+                println!("average {average:.1}");
+                assert!(average < wanted * 1.1, "{average} instead of {wanted} Mbps");
+            }
+        }
+    }
+
     #[test]
     fn runs_before_others_only_when_frames_get_lost() {
         let mut help = Help::default();

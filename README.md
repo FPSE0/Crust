@@ -13,15 +13,17 @@ Press a key and the last minute of your game is saved. One small file, no accoun
 
 Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language it is written in. We shortened it to **Crust**.
 
-![The Recording page of the settings](docs/page-recording.png)
-
-| Clips | Sound |
+| Recording | Clips |
 |---|---|
-| ![The Clips page](docs/page-clips.png) | ![The Sound page](docs/page-sound.png) |
+| ![The Recording page](docs/settings-recording.png) | ![The Clips page](docs/settings-clips.png) |
 
-| Hotkeys | App |
+| Sound | Hotkeys |
 |---|---|
-| ![The Hotkeys page](docs/page-hotkeys.png) | ![The App page](docs/page-app.png) |
+| ![The Sound page](docs/settings-sound.png) | ![The Hotkeys page](docs/settings-hotkeys.png) |
+
+| App | Help |
+|---|---|
+| ![The App page](docs/settings-app.png) | ![The Help page](docs/settings-help.png) |
 
 ## Download
 
@@ -46,6 +48,7 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Copy for Discord**: one key makes a copy of the last clip that is under 20 MB. Paste it into a chat with Ctrl+V.
 - **Sorted by game**, each in its own folder
 - **All your clips in one place**: watch, copy or delete them right in the app
+- **Optimize**: one button that quits Medal, OBS and Overwolf (Outplayed) when they run next to Crust
 - **On and off with one key**, or by itself when a game opens and closes
 - **Stretched resolutions** fill the whole video, the way you see them
 
@@ -93,7 +96,7 @@ The CPU and FPS numbers are from a slightly older version. Your PC and game will
 - Clips longer than about 6 minutes do not fit into a Discord copy.
 - Discord copies are deleted after a day. The clips themselves are never deleted.
 
-Found a problem? Open an issue, and add your Windows version, your graphics card and the `log.txt` next to `Crust.exe`. It can contain folder names, so have a look at it first.
+Found a problem? Open the settings, go to *Help* and click *Open GitHub*. It opens a new issue here with your Windows version and graphics card filled in, and shows the `log.txt` to add. It can contain folder names, so have a look at it first. Nothing is sent by itself.
 
 ## License
 

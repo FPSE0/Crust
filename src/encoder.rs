@@ -136,7 +136,8 @@ impl Encoder {
                 (eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32).into(),
             );
             set(&CODECAPI_AVEncCommonMeanBitRate, bitrate.into());
-            set(&CODECAPI_AVEncCommonMaxBitRate, (bitrate / 2 * 3).into());
+            // With a higher limit, a match uses it all the time after a calm menu.
+            set(&CODECAPI_AVEncCommonMaxBitRate, bitrate.into());
             set(&CODECAPI_AVEncMPVGOPSize, fps.into()); // a keyframe every second
             set(&CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
             // On the CPU this mode takes a third more work.

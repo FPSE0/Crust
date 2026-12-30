@@ -1,6 +1,7 @@
 //! The settings window: groups on the left, their names and values on the right, drawn by the app itself. It exists only while open.
 
 use crate::config::{self, Config, Hotkey};
+use crate::others::{self, Others};
 use crate::update::{self, Release};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
@@ -29,6 +30,8 @@ use windows::core::{HSTRING, Result, w};
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The new version is downloaded.
 const WM_FETCHED: u32 = WM_APP;
+/// The timer that looks whether other recorders closed.
+const CLOSED: usize = 2;
 
 // Colours as 0xRRGGBB.
 const BACK: u32 = 0x111113;
@@ -66,20 +69,22 @@ const INSET: i32 = 14;
 /// Rows that belong together: their title, and where the first one starts and each one ends.
 type Group = (&'static str, &'static [i32]);
 /// Every page: its name and its groups.
-const PAGES: [(&str, &[Group]); 5] = [
+const PAGES: [(&str, &[Group]); 6] = [
     ("Recording", &[("Replay", &[84, 146]), ("Video", &[180, 258, 298, 338, 378, 418, 458])]),
     ("Clips", &[]),
     ("Sound", &[("Game", &[84, 124]), ("Microphone", &[158, 198, 238, 300, 340]), ("Crust", &[374, 436])]),
     ("Hotkeys", &[("Clips", &[84, 124, 164, 204]), ("Crust", &[238, 278])]),
-    ("App", &[("Files", &[84, 124, 164]), ("Start", &[198, 238, 278]), ("Update", &[312, 352])]),
+    ("App", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Performance", &[312, 352]), ("Update", &[386, 426])]),
+    ("Help", &[("Found a problem?", &[84, 124, 164])]),
 ];
 const RECORDING: usize = 0;
 const CLIPS: usize = 1;
 const SOUND: usize = 2;
 const HOTKEYS: usize = 3;
 const APP: usize = 4;
+const HELP: usize = 5;
 /// Controls with this are on every page.
-const ALL: usize = 5;
+const ALL: usize = 6;
 /// The narrowest a clip's card gets, the space between two and the room under the picture.
 const CARD: i32 = 170;
 const GAP: i32 = 14;
@@ -136,8 +141,14 @@ enum Item {
     Auto,
     Browse,
     Storage,
+    /// Closes other recorders.
+    Recorders,
     /// Looks for a new version, then installs it.
     Update,
+    /// Opens the page to report a bug.
+    Report,
+    /// Shows the log in its folder.
+    Log,
     /// Plays a clip of the list.
     Play(usize),
     /// Copies it for Discord.
@@ -154,12 +165,13 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 33] = [
+const ITEMS: [(Item, usize, [i32; 4]); 37] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SOUND), ALL, [10, 140, 158, 176]),
     (Page(HOTKEYS), ALL, [10, 178, 158, 214]),
     (Page(APP), ALL, [10, 216, 158, 252]),
+    (Page(HELP), ALL, [10, 254, 158, 290]),
     (Length, RECORDING, [206, 118, 586, 142]),
     (Bitrate, RECORDING, [206, 232, 586, 256]),
     (Quality, RECORDING, [426, 264, 586, 292]),
@@ -177,11 +189,14 @@ const ITEMS: [(Item, usize, [i32; 4]); 33] = [
     (SaveKey, HOTKEYS, [446, 130, 586, 158]),
     (DiscordKey, HOTKEYS, [446, 170, 586, 198]),
     (OnOffKey, HOTKEYS, [446, 244, 586, 272]),
-    (Browse, APP, [316, 90, 586, 118]),
-    (Storage, APP, [426, 130, 586, 158]),
-    (Startup, APP, [550, 204, 586, 232]),
-    (Auto, APP, [550, 244, 586, 272]),
-    (Update, APP, [446, 318, 586, 346]),
+    (Startup, APP, [550, 90, 586, 118]),
+    (Auto, APP, [550, 130, 586, 158]),
+    (Browse, APP, [316, 204, 586, 232]),
+    (Storage, APP, [426, 244, 586, 272]),
+    (Recorders, APP, [446, 318, 586, 346]),
+    (Update, APP, [446, 392, 586, 420]),
+    (Report, HELP, [446, 90, 586, 118]),
+    (Log, HELP, [446, 130, 586, 158]),
     (Folder, CLIPS, [398, 14, 488, 42]),
     (Save, ALL, [508, 476, 600, 508]),
     (Cancel, ALL, [420, 476, 500, 508]),
@@ -213,6 +228,9 @@ fn about(item: Item) -> Option<&'static str> {
         Browse => "The folder for your clips. Click it to pick another one.",
         Storage => "RAM is best for most PCs. Drive needs less RAM, but writes to your drive all the time.",
         Startup => "Opens Crust with Windows. It stays off until you turn it on or a game does.",
+        Report => "Opens a page on GitHub where you can write what happened, and shows the log so you can add it. Needs a free account.",
+        Log => "What Crust did and what went wrong, with the time. Good to add when you report a bug.",
+        Recorders => "Quits Medal, OBS and Overwolf (Outplayed), because two recorders at once cost more FPS. Finish your recordings in them first.",
         Auto => "Turns Crust on when a game opens, and off when it closes.",
         _ => return None,
     })
@@ -494,6 +512,20 @@ fn make_fonts(dpi: i32) -> [HFONT; 5] {
     })
 }
 
+/// How far closing other recorders is.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Closing {
+    #[default]
+    No,
+    Asked,
+    /// Those that only hid were ended.
+    Ended,
+    /// OBS is still open. It stays open to ask about a recording or stream.
+    ObsStays,
+    /// OBS was ended too.
+    ObsEnded,
+}
+
 struct Form {
     window: HWND,
     dpi: i32,
@@ -529,6 +561,8 @@ struct Form {
     deleting: Cell<Option<usize>>,
     /// Which clips have a Discord copy.
     copies: RefCell<Vec<bool>>,
+    others: RefCell<Others>,
+    closing: Cell<Closing>,
     /// Changed by the thread that downloads, with what went wrong.
     news: Arc<Mutex<(News, String)>>,
     on_active: Box<dyn Fn(bool)>,
@@ -627,6 +661,8 @@ pub fn open(
             pictures: Pictures::default(),
             deleting: Cell::new(None),
             copies: RefCell::new(Vec::new()),
+            others: RefCell::default(),
+            closing: Cell::default(),
             news: Arc::new(Mutex::new((News::Unknown, String::new()))),
             on_active: Box::new(on_active),
             on_done: Box::new(on_done),
@@ -641,6 +677,7 @@ pub fn open(
 pub fn show_update() {
     if let Some(f) = form() {
         f.page.set(APP);
+        f.look_for_others();
         // A version that was found already waits for the user's click.
         if !matches!(f.news.lock().unwrap().0, News::Ready(_)) {
             f.update();
@@ -850,7 +887,7 @@ impl Painter<'_> {
         self.circle(if on { r - 9 } else { l + 9 }, y, 6, if !usable { BACK } else if on { 0xFFFFFF } else { DIM });
     }
 
-    /// A folder or a hotkey, which can be clicked to change it.
+    /// A folder, or a button with a hotkey or what it does.
     fn link(&self, item: Item, name: &str, value: &str) {
         self.name(item, name, TEXT);
         let listening = self.form.listening.get() == Some(item);
@@ -861,6 +898,26 @@ impl Painter<'_> {
             let [l, t, r, b] = self.at.area(item);
             self.round([l, t + 1, r, b - 1], 6, if listening { ACCENT } else if self.hover(item) { DIM } else { TRACK }, false);
             self.text(value, self.at.area(item), PLAIN, rgb, CENTER);
+        }
+    }
+
+    /// Which other recorder runs, and the button that quits it.
+    fn recorders(&self) {
+        let button = match self.form.closing.get() {
+            Closing::No => "Optimize",
+            Closing::ObsStays => "Quit OBS anyway",
+            _ => "Closing...",
+        };
+        match &*self.form.others.borrow() {
+            Others::Apps(apps) => self.link(Recorders, &apps.join(", "), button),
+            Others::Xbox => self.link(Recorders, "Xbox recording", button),
+            Others::Nvidia => self.link(Recorders, "NVIDIA overlay", button),
+            Others::Nobody => {
+                self.name(Recorders, "No other recorder", TEXT);
+                let area @ [l, t, r, b] = self.at.area(Recorders);
+                self.round([l, t + 1, r, b - 1], 6, TRACK, false);
+                self.text(button, area, PLAIN, DIM, CENTER);
+            }
         }
     }
 
@@ -1041,6 +1098,15 @@ impl Painter<'_> {
                     square(4.2, 4.2, 15.6, 15.6, 4.0);
                     line(9.0, 15.3, 15.0, 15.3);
                 }
+                HELP => {
+                    circle(12.0, 12.0, 8.0);
+                    // A question mark.
+                    for [x1, y1, x2, y2, x3, y3, x4, y4] in [[9.7, 10.0, 9.7, 7.0, 14.3, 7.0, 14.3, 10.0], [14.3, 10.0, 14.3, 11.7, 12.0, 11.6, 12.0, 13.4]] {
+                        let (x, y) = (|n: f32| left + n * scale, |n: f32| top + n * scale);
+                        GdipDrawBezier(self.graphics, pen, x(x1), y(y1), x(x2), y(y2), x(x3), y(y3), x(x4), y(y4));
+                    }
+                    GdipFillEllipse(self.graphics, brush as _, left + 11.0 * scale, top + 15.2 * scale, 2.0 * scale, 2.0 * scale);
+                }
                 _ => {
                     for (x, y) in [(14.5, 8.0), (9.5, 16.0)] {
                         line(4.0, y, x - 2.5, y);
@@ -1149,11 +1215,18 @@ impl Painter<'_> {
                 self.link(OnOffKey, "Turn on or off", &draft.label(OnOffKey));
             }
             APP => {
+                self.recorders();
                 self.link(Browse, "Save to", &draft.config.output.display().to_string());
                 self.stepper(Storage, "Keep replay in", &draft);
                 self.switch(Startup, "Start with Windows", true, draft.config.autostart);
                 self.switch(Auto, "Turn on and off with games", true, draft.config.auto_on_off);
                 self.update();
+            }
+            HELP => {
+                self.link(Report, "Report a bug", "Open GitHub");
+                self.link(Log, "Log file", "Show in folder");
+                let thanks = "Thank you for helping us make Crust better. We appreciate every report, even a small one.";
+                self.text(thanks, [LEFT + 2, 174, right, 210], SMALL, DIM, DT_WORDBREAK);
             }
             _ => {}
         }
@@ -1274,6 +1347,58 @@ impl Form {
 
     fn look_for_microphones(&self) {
         self.draft.borrow_mut().microphones = crate::audio::microphones().unwrap_or_default();
+    }
+
+    fn look_for_others(&self) {
+        let found = others::look();
+        // An app that was just opened is asked to close first, too.
+        let before = self.others.replace(found.clone());
+        let nothing_new = matches!((&before, &found), (Others::Apps(old), Others::Apps(now)) if now.iter().all(|a| old.contains(a)));
+        if !nothing_new && self.closing.replace(Closing::No) != Closing::No {
+            self.error.borrow_mut().clear();
+        }
+    }
+
+    /// Asks other recorders to close.
+    fn close_others(&self) {
+        match (&*self.others.borrow(), self.closing.get()) {
+            (Others::Apps(apps), Closing::No) => {
+                others::close(apps);
+                self.closing.set(Closing::Asked);
+            }
+            (Others::Apps(apps), Closing::ObsStays) => {
+                others::end(apps);
+                self.closing.set(Closing::ObsEnded);
+            }
+            (Others::Xbox, _) => return crate::open("ms-settings:gaming-gamedvr".as_ref()),
+            (Others::Nvidia, _) => {
+                *self.error.borrow_mut() = "Only NVIDIA's own menu can turn off Instant Replay. Press Alt+Z.".into();
+                return;
+            }
+            _ => return,
+        }
+        self.error.borrow_mut().clear();
+        unsafe { SetTimer(Some(self.window), CLOSED, 2500, None) };
+    }
+
+    /// Looks whether they closed, and ends those that only hid.
+    fn others_closed(&self) {
+        self.look_for_others();
+        let Others::Apps(apps) = self.others.borrow().clone() else { return };
+        let hidden: Vec<_> = apps.iter().copied().filter(|a| *a != "OBS").collect();
+        let (next, error) = match self.closing.get() {
+            Closing::Asked if !hidden.is_empty() => {
+                others::end(&hidden);
+                self.closing.set(Closing::Ended);
+                unsafe { SetTimer(Some(self.window), CLOSED, 1000, None) };
+                return;
+            }
+            Closing::Asked | Closing::Ended if hidden.is_empty() => (Closing::ObsStays, "OBS is still open. Quitting it can break a recording."),
+            Closing::Ended | Closing::ObsEnded => (Closing::No, "Could not close it. Please close it yourself."),
+            _ => return,
+        };
+        self.closing.set(next);
+        *self.error.borrow_mut() = error.into();
     }
 
     fn look_for_copies(&self) {
@@ -1566,6 +1691,9 @@ impl Form {
                 if n == SOUND {
                     self.look_for_microphones();
                 }
+                if n == APP {
+                    self.look_for_others();
+                }
                 if n == CLIPS {
                     self.scroll.set(0);
                     self.look_for_clips();
@@ -1597,7 +1725,10 @@ impl Form {
                 self.error.borrow_mut().clear();
                 self.listening.set(Some(item));
             }
+            Recorders => self.close_others(),
             Update => self.update(),
+            Report => crate::report::open_page(),
+            Log => crate::report::show_log(),
             _ => self.draft.borrow_mut().step(item, true),
         }
         self.redraw();
@@ -1633,7 +1764,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Resolution | Rate | Bitrate | MicVolume | OwnVolume | MicDevice | Storage))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | GameOnly | Mic | MicFile | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Update | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | GameOnly | Mic | MicFile | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Recorders | Update | Report | Log | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) => return self.save(),
@@ -1810,6 +1941,11 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             f.hover.set(None);
             f.scroll_to(f.scroll.get() - (wparam.0 >> 16) as i16 as i32 * 80 / 120);
         }
+        WM_TIMER if wparam.0 == CLOSED => {
+            let _ = unsafe { KillTimer(Some(window), CLOSED) };
+            f.others_closed();
+            f.redraw();
+        }
         WM_TIMER => {
             let _ = unsafe { KillTimer(Some(window), 1) };
             f.resting.set((f.resting.get().0, true));
@@ -1828,6 +1964,10 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             // A microphone may have been plugged in meanwhile.
             if active && f.page.get() == SOUND {
                 f.look_for_microphones();
+                f.redraw();
+            }
+            if active && f.page.get() == APP {
+                f.look_for_others();
                 f.redraw();
             }
             // A clip may have been saved or deleted meanwhile.
@@ -1910,7 +2050,7 @@ mod tests {
     fn every_setting_is_explained_at_its_own_name() {
         for (width, height) in [MIN, (WIDTH, HEIGHT), (1400, 900)] {
             let at = Layout { width, height, scroll: 0, footer: false };
-            for page in [RECORDING, SOUND, HOTKEYS, APP] {
+            for page in [RECORDING, SOUND, HOTKEYS, APP, HELP] {
                 let items: Vec<_> = ITEMS.iter().filter(|(i, p, _)| *p == page && *i != Update).map(|i| i.0).collect();
                 let areas: Vec<_> = items.iter().flat_map(|i| [at.name_area(*i), at.area(*i)]).collect();
                 assert!(items.iter().all(|i| about(*i).is_some()));

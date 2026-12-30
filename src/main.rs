@@ -7,9 +7,12 @@ mod drive;
 mod encoder;
 mod game;
 mod glass;
+mod menu;
 mod mp4;
 mod nvidia;
+mod others;
 mod popup;
+mod report;
 mod scale;
 mod settings;
 mod small;
@@ -93,7 +96,7 @@ fn app_folder() -> PathBuf {
 /// Appends to log.txt next to the app, with the time.
 pub fn log(text: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(app_folder().join("log.txt")) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(report::log_file()) {
         let t = unsafe { GetLocalTime() };
         let _ = writeln!(f, "{}-{:02}-{:02} {:02}:{:02}:{:02}  {text}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     }
@@ -330,22 +333,29 @@ fn menu_command(window: HWND) -> usize {
         let c = &a.config;
         (a.on, a.recording, c.save_key.text.clone(), c.record_key.text.clone(), c.on_off_key.text.clone(), c.discord_key.text.clone())
     });
+    let entry = |id: usize, text: &str, key: &str| (id, text.to_string(), key.to_string());
+    let line = || entry(0, "", "");
+    let mut entries = vec![entry(ON_OFF, if on { "Turn off" } else { "Turn on" }, &on_off_key), line()];
+    if on {
+        entries.extend([entry(SAVE, "Save replay", &save_key), entry(RECORD, if recording { "Stop recording" } else { "Start recording" }, &record_key), line()]);
+    }
+    entries.extend([
+        entry(SMALL, "Copy last clip for Discord", &discord_key),
+        entry(FOLDER, "Open recordings folder", ""),
+        entry(SETTINGS, "Settings", ""),
+        entry(QUIT, "Quit", ""),
+    ]);
+    menu::show(&entries).unwrap_or_else(|| windows_menu(window, &entries))
+}
+
+/// For Windows 10, and when the user turned transparency off.
+fn windows_menu(window: HWND, entries: &[menu::Entry]) -> usize {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
-        let add = |id: usize, text: String| {
-            let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(text));
-        };
-        add(ON_OFF, format!("Turn {}\t{on_off_key}", if on { "off" } else { "on" }));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        if on {
-            add(SAVE, format!("Save replay\t{save_key}"));
-            add(RECORD, format!("{} recording\t{record_key}", if recording { "Stop" } else { "Start" }));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        for (id, text, key) in entries {
+            let kind = if *id == 0 { MF_SEPARATOR } else { MF_STRING };
+            let _ = AppendMenuW(menu, kind, *id, &HSTRING::from(if key.is_empty() { text.clone() } else { format!("{text}\t{key}") }));
         }
-        add(SMALL, format!("Copy last clip for Discord\t{discord_key}"));
-        add(FOLDER, "Open recordings folder".into());
-        add(SETTINGS, "Settings".into());
-        add(QUIT, "Quit".into());
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         // Without this the menu does not close when clicking elsewhere.
@@ -754,7 +764,7 @@ fn start() -> std::result::Result<(), String> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         single
     };
-    trim_log(&app_folder().join("log.txt"));
+    trim_log(&report::log_file());
     log(&format!("Crust {} is {}", env!("CARGO_PKG_VERSION"), if on { "on" } else { "off" }));
     // Opened by the user, not turned on or off by the process before this one, which tells it by itself.
     let updated = arguments.get(2).is_some_and(|a| a == "updated");
