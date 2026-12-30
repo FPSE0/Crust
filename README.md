@@ -13,15 +13,15 @@ Press a key and the last minute of your game is saved. One small file, no accoun
 
 Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language it is written in. We shortened it to **Crust**.
 
-![The Recording page of the settings](docs/recording.png)
+![The Recording page of the settings](docs/page-recording.png)
 
 | Clips | Sound |
 |---|---|
-| ![The Clips page](docs/clips.png) | ![The Sound page](docs/sound.png) |
+| ![The Clips page](docs/page-clips.png) | ![The Sound page](docs/page-sound.png) |
 
 | Hotkeys | App |
 |---|---|
-| ![The Hotkeys page](docs/hotkeys.png) | ![The App page](docs/app.png) |
+| ![The Hotkeys page](docs/page-hotkeys.png) | ![The App page](docs/page-app.png) |
 
 ## Download
 
