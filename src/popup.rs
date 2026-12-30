@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 // Sizes are for a 96 DPI screen and scaled when used.
-const WIDTH: i32 = 420;
+const WIDTH: i32 = 360;
 const PAD: i32 = 24;
 const ICON: i32 = 36;
 const BUTTON: (i32, i32) = (104, 34);
@@ -91,7 +91,10 @@ unsafe fn talk(window: HWND, release: &Release, glass: bool) -> Result<()> {
         let mut buttons = present(window, dpi, release, hover, glass)?;
         let mut size = RECT::default();
         GetWindowRect(window, &mut size)?;
-        let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - size.right + size.left) / 2, (GetSystemMetrics(SM_CYSCREEN) - size.bottom + size.top) / 2);
+        // In the middle above the taskbar, like the settings.
+        let mut desk = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut desk as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default())?;
+        let (x, y) = ((desk.left + desk.right - size.right + size.left) / 2, (desk.top + desk.bottom - size.bottom + size.top) / 2);
         SetWindowPos(window, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
         // Where the mouse holds it while it is dragged.
         let mut held = None;
