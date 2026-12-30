@@ -901,24 +901,21 @@ impl Painter<'_> {
         }
     }
 
-    /// Which other recorder runs, and the button that quits it.
+    /// The button that quits other recorders. The note at its name tells which one runs.
     fn recorders(&self) {
+        const NAME: &str = "Maximum performance";
         let button = match self.form.closing.get() {
             Closing::No => "Optimize",
             Closing::ObsStays => "Quit OBS anyway",
             _ => "Closing...",
         };
-        match &*self.form.others.borrow() {
-            Others::Apps(apps) => self.link(Recorders, &apps.join(", "), button),
-            Others::Xbox => self.link(Recorders, "Xbox recording", button),
-            Others::Nvidia => self.link(Recorders, "NVIDIA overlay", button),
-            Others::Nobody => {
-                self.name(Recorders, "No other recorder", TEXT);
-                let area @ [l, t, r, b] = self.at.area(Recorders);
-                self.round([l, t + 1, r, b - 1], 6, TRACK, false);
-                self.text(button, area, PLAIN, DIM, CENTER);
-            }
+        if *self.form.others.borrow() != Others::Nobody {
+            return self.link(Recorders, NAME, button);
         }
+        self.name(Recorders, NAME, TEXT);
+        let area @ [l, t, r, b] = self.at.area(Recorders);
+        self.round([l, t + 1, r, b - 1], 6, TRACK, false);
+        self.text("Optimized", area, PLAIN, DIM, CENTER);
     }
 
     /// This version, and what can be done to get a newer one.
@@ -1246,6 +1243,13 @@ impl Painter<'_> {
     fn explain(&self, item: Item) {
         const PAD: i32 = 10;
         let Some(text) = about(item) else { return };
+        let running = match &*self.form.others.borrow() {
+            Others::Apps(apps) => apps.join(", "),
+            Others::Xbox => "Xbox recording".into(),
+            Others::Nvidia => "NVIDIA overlay".into(),
+            Others::Nobody => "no other recorder".into(),
+        };
+        let text = &if item == Recorders { format!("{text} Running now: {running}.") } else { text.into() };
         let [l, t, _, b] = self.at.name_area(item);
         let mut size = RECT { right: self.px(270), ..Default::default() };
         let mut wide: Vec<u16> = text.encode_utf16().collect();

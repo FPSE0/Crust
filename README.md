@@ -23,7 +23,7 @@ Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language
     <td width="50%" align="center"><b>Hotkeys</b><br><br><img src="docs/settings-hotkeys.png" alt="The Hotkeys page of the settings"></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><b>App</b><br><br><img src="docs/settings-app.png" alt="The App page of the settings"></td>
+    <td width="50%" align="center"><b>App</b><br><br><img src="docs/app-page.png" alt="The App page of the settings"></td>
     <td width="50%" align="center"><b>Help</b><br><br><img src="docs/settings-help.png" alt="The Help page of the settings"></td>
   </tr>
 </table>
