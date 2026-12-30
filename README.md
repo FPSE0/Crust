@@ -13,7 +13,15 @@ Press a key and the last minute of your game is saved. One small file, no accoun
 
 Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language it is written in. We shortened it to **Crust**.
 
-![The settings window](docs/settings.png)
+![The Recording page of the settings](docs/settings.png)
+
+| Clips | Sound |
+|---|---|
+| ![The Clips page](docs/clips.png) | ![The Sound page](docs/sound.png) |
+
+| Hotkeys | App |
+|---|---|
+| ![The Hotkeys page](docs/hotkeys.png) | ![The App page](docs/app.png) |
 
 ## Download
 
@@ -58,9 +66,9 @@ Measured in VALORANT on one PC (Ryzen 7 5800X, RTX 2060 Super, 1440p 60 FPS vide
 |---|---|
 | RAM in use | 259 MB, nearly all of it the replay itself |
 | CPU | 0.14% |
-| FPS lost | 2.6% facing a wall, 8.8% in a busier view |
+| FPS lost | 2.6% facing a wall, 8.8% in a busier view, 3.6% in two real deathmatches (446 against 462 FPS) |
 
-The CPU and FPS numbers are from a slightly older version. Your PC and game will give different ones.
+The deathmatch number is from this version, and a rough one: the FPS moved about as much without Crust. The other CPU and FPS numbers are from a slightly older version. Your PC and game will give different ones.
 
 ### Compared with other recorders
 

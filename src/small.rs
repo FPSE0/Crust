@@ -3,6 +3,7 @@
 
 use crate::buffer::{Packet, SECOND};
 use crate::mp4::set_video_attributes;
+use crate::toast::Look;
 use crate::{game, mp4, nvidia, sound, toast, video};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -55,7 +56,7 @@ pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
             }
         },
     };
-    let toast = toast::show(text, crate::ICON_ON, copy);
+    let toast = toast::show(text, if copy.is_some() { Look::On } else { Look::Problem }, copy);
     sound::play(notes, volume);
     clean_up(folder);
     let _ = toast.join();
@@ -128,7 +129,7 @@ fn copy_of(clip: &Path) -> std::result::Result<PathBuf, String> {
     let copy = name("");
     if !copy.exists() {
         let text = if game::current().is_some() { "Making a Discord copy|Slower while you play" } else { "Making a Discord copy" };
-        toast::show(text, crate::ICON_ON, None);
+        toast::show(text, Look::On, None);
         // Gets its real name when it is complete.
         let part = name(PART);
         let made = make(clip, &part).and_then(|_| std::fs::rename(&part, &copy).map_err(|e| e.to_string()));

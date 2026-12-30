@@ -8,13 +8,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::{
-    FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHBITMAP, GdipCreateTexture, GdipDisposeImage, GdipScaleTextureTransform, GdipTranslateTextureTransform, GpPath, MatrixOrderPrepend, WrapModeClamp, GdipCreateFontFromDC, GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePath, GdipCreatePen1,
-    GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteFont, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDrawLine,
-    GdipDrawPath, GdipDrawString, GdipFillEllipse, GdipFillPath, GdipSetInterpolationMode, GdipSetSmoothingMode, GdipSetTextRenderingHint, GdipStringFormatGetGenericTypographic, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, GpGraphics, InterpolationModeHighQualityBicubic, PointF, RectF, SmoothingModeAntiAlias, TextRenderingHintAntiAliasGridFit, UnitPixel,
+    DashCapFlat, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHBITMAP, GdipCreateTexture, GdipDisposeImage, GdipScaleTextureTransform, GdipTranslateTextureTransform, GpPath, MatrixOrderPrepend, WrapModeClamp, GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePath, GdipCreatePen1,
+    GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDrawBezier, GdipDrawEllipse, GdipDrawLine, GdipDrawPolygon,
+    GdipDrawPath, GdipFillEllipse, GdipFillPath, GdipFillPolygon, GdipSetInterpolationMode, GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode, GdiplusShutdown, GdiplusStartup,
+    GdiplusStartupInput, GpGraphics, InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound, PointF, SmoothingModeAntiAlias, UnitPixel,
     WrapModeTileFlipXY,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
@@ -40,7 +39,7 @@ const LINE: u32 = 0x25252A;
 const SELECTED: u32 = 0x1F1F23;
 const TEXT: u32 = 0xE8E8EA;
 const WHITE: u32 = 0xFFFFFF;
-const DIM: u32 = 0x8E8E94;
+const DIM: u32 = 0x9C9CA2;
 const TRACK: u32 = 0x3A3A3F;
 /// The middle of the orange in the app's icon.
 const ACCENT: u32 = 0xF0702C;
@@ -66,13 +65,13 @@ const INSET: i32 = 14;
 
 /// Rows that belong together: their title, and where the first one starts and each one ends.
 type Group = (&'static str, &'static [i32]);
-/// Every page: its name, its icon and its groups.
-const PAGES: [(&str, &str, &[Group]); 5] = [
-    ("Recording", "\u{E714}", &[("Replay", &[84, 146]), ("Video", &[180, 258, 298, 338, 378, 418, 458])]),
-    ("Clips", "\u{E8B2}", &[]),
-    ("Sound", "\u{E720}", &[("Game", &[84, 124]), ("Microphone", &[158, 198, 238, 300, 340]), ("Crust", &[374, 436])]),
-    ("Hotkeys", "\u{E765}", &[("Clips", &[84, 124, 164, 204]), ("Crust", &[238, 278])]),
-    ("App", "\u{E713}", &[("Files", &[84, 124, 164]), ("Start", &[198, 238, 278]), ("Update", &[312, 352])]),
+/// Every page: its name and its groups.
+const PAGES: [(&str, &[Group]); 5] = [
+    ("Recording", &[("Replay", &[84, 146]), ("Video", &[180, 258, 298, 338, 378, 418, 458])]),
+    ("Clips", &[]),
+    ("Sound", &[("Game", &[84, 124]), ("Microphone", &[158, 198, 238, 300, 340]), ("Crust", &[374, 436])]),
+    ("Hotkeys", &[("Clips", &[84, 124, 164, 204]), ("Crust", &[238, 278])]),
+    ("App", &[("Files", &[84, 124, 164]), ("Start", &[198, 238, 278]), ("Update", &[312, 352])]),
 ];
 const RECORDING: usize = 0;
 const CLIPS: usize = 1;
@@ -112,6 +111,9 @@ const SIZES: [Option<(u32, u32)>; 5] =
 enum Item {
     /// Opens a group.
     Page(usize),
+    Minimize,
+    /// Fills the screen, or goes back to the size before.
+    Maximize,
     Close,
     Stretch,
     Hevc,
@@ -152,7 +154,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 31] = [
+const ITEMS: [(Item, usize, [i32; 4]); 33] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SOUND), ALL, [10, 140, 158, 176]),
@@ -180,11 +182,41 @@ const ITEMS: [(Item, usize, [i32; 4]); 31] = [
     (Startup, APP, [550, 204, 586, 232]),
     (Auto, APP, [550, 244, 586, 272]),
     (Update, APP, [446, 318, 586, 346]),
-    (Folder, CLIPS, [470, 14, 560, 42]),
+    (Folder, CLIPS, [398, 14, 488, 42]),
     (Save, ALL, [508, 476, 600, 508]),
     (Cancel, ALL, [420, 476, 500, 508]),
+    (Minimize, ALL, [500, 10, 536, 46]),
+    (Maximize, ALL, [536, 10, 572, 46]),
     (Close, ALL, [572, 10, 608, 46]),
 ];
+
+/// What a setting does, shown when the mouse rests on its name.
+fn about(item: Item) -> Option<&'static str> {
+    Some(match item {
+        Length => "How much of your game is saved when you press the save key. Longer takes more room.",
+        Bitrate => "Higher looks sharper, but makes bigger files and takes more room.",
+        Quality => "Quick choices for the bit rate above.",
+        Resolution => "The size of the video. In-game keeps the size your game runs at.",
+        Rate => "How smooth the video is, in pictures a second. 60 is good for most games.",
+        Stretch => "Stretches the picture over the whole video, so there are no black bars.",
+        Hevc => "Files are about a third smaller. Some players and editors can't open them.",
+        GameOnly => "Leaves Discord and music out of your clips while a game is open. You still hear them yourself.",
+        Mic => "Adds your voice to your clips.",
+        MicDevice => "The microphone that is recorded.",
+        MicVolume => "How loud your voice is in your clips.",
+        MicFile => "Also saves your voice and the game as two sound files next to the clip, for editing.",
+        OwnVolume => "How loud Crust's own sounds are, like the one for a saved replay. They play when you let go.",
+        RecordKey => "Records everything from the first press until you press it again.",
+        SaveKey => "Saves what just happened, as far back as the replay length.",
+        DiscordKey => "Makes a copy under 20 MB of your newest clip. Paste it in Discord with Ctrl+V.",
+        OnOffKey => "Turns Crust itself on or off. It only keeps a replay while it is on.",
+        Browse => "The folder for your clips. Click it to pick another one.",
+        Storage => "RAM is best for most PCs. Drive needs less RAM, but writes to your drive all the time.",
+        Startup => "Opens Crust with Windows. It stays off until you turn it on or a game does.",
+        Auto => "Turns Crust on when a game opens, and off when it closes.",
+        _ => return None,
+    })
+}
 
 /// Where everything is in a window of this size.
 #[derive(Clone, Copy)]
@@ -226,6 +258,17 @@ impl Layout {
             // These get wider.
             Length | Bitrate | MicDevice | MicVolume | OwnVolume | Browse => [l, t, r + dx, b],
             _ => [l + dx, t, r + dx, b],
+        }
+    }
+
+    /// Where the name of a setting is. Sliders have it above them.
+    fn name_area(self, item: Item) -> [i32; 4] {
+        let [l, t, r, b] = self.area(item);
+        match item {
+            // There is a note in between.
+            Bitrate => [l, t - 42, r - 80, t - 22],
+            Length | MicVolume | OwnVolume => [l, t - 24, r - 80, t - 4],
+            _ => [LEFT + INSET, t, l - 4, b],
         }
     }
 
@@ -431,6 +474,14 @@ enum News {
     Fetching,
 }
 
+/// Whether a pixel of a box is not cut off by its round corners.
+fn inside(area: &RECT, radius: i32, x: i32, y: i32) -> bool {
+    // How far it is from the straight parts of the edges.
+    let dx = (area.left + radius - x).max(x + 1 - area.right + radius).max(0);
+    let dy = (area.top + radius - y).max(y + 1 - area.bottom + radius).max(0);
+    dx * dx + dy * dy <= radius * radius
+}
+
 fn make_fonts(dpi: i32) -> [HFONT; 5] {
     [(16, 600, "Segoe UI"), (14, 400, "Segoe UI"), (12, 400, "Segoe UI"), (18, 600, "Segoe UI"), (16, 400, "Segoe MDL2 Assets")].map(|(size, weight, face)| {
         let mut f = LOGFONTW { lfHeight: -size * dpi / 96, lfWeight: weight, ..Default::default() };
@@ -451,7 +502,11 @@ struct Form {
     scroll: Cell<i32>,
     /// What the mouse is on.
     hover: Cell<Option<Item>>,
+    /// The setting whose name the mouse is on, and whether it has been there long enough to explain it.
+    resting: Cell<(Option<Item>, bool)>,
     gdi_plus: usize,
+    /// The blur behind the window shows through its background.
+    glass: bool,
     fonts: [HFONT; 5],
     /// The group that is open.
     page: Cell<usize>,
@@ -498,7 +553,12 @@ pub fn open(
     on_done: impl Fn(bool) + 'static,
 ) -> Result<()> {
     if let Some(f) = form() {
-        let _ = unsafe { SetForegroundWindow(f.window) };
+        unsafe {
+            if IsIconic(f.window).as_bool() {
+                let _ = ShowWindow(f.window, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(f.window);
+        }
         return Ok(());
     }
     unsafe {
@@ -528,7 +588,7 @@ pub fn open(
             w!("CrustSettings"),
             w!("Crust settings"),
             // Windows only resizes a window with a thick frame. WM_NCCALCSIZE hides the frame.
-            WS_POPUP | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX,
+            WS_POPUP | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
             (desk.left + desk.right - width) / 2,
             (desk.top + desk.bottom - height) / 2,
             width,
@@ -538,9 +598,7 @@ pub fn open(
             Some(instance),
             None,
         )?;
-        // Rounded corners on Windows 11. Older versions ignore it.
-        let round = 2u32;
-        let _ = DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
+        let glass = crate::glass::enable(window);
 
         let mut gdi_plus = 0;
         let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
@@ -552,7 +610,9 @@ pub fn open(
             size: Cell::new((width, height)),
             scroll: Cell::new(0),
             hover: Cell::new(None),
+            resting: Cell::default(),
             gdi_plus,
+            glass,
             fonts: make_fonts(dpi),
             page: Cell::new(RECORDING),
             file: file.into(),
@@ -670,21 +730,6 @@ impl Painter<'_> {
         }
     }
 
-    /// Text in the font that is selected now, going from one color at a point to another at a second one.
-    fn soft_text(&self, text: &str, (from, to): (PointF, PointF), (first, last): (u32, u32)) {
-        unsafe {
-            let (mut font, mut format, mut brush) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-            GdipCreateFontFromDC(self.dc, &mut font);
-            GdipStringFormatGetGenericTypographic(&mut format);
-            GdipCreateLineBrush(&from, &to, 0xFF000000 | first, 0xFF000000 | last, WrapModeTileFlipXY, &mut brush);
-            GdipSetTextRenderingHint(self.graphics, TextRenderingHintAntiAliasGridFit);
-            let place = RectF { X: from.X, Y: from.Y, Width: 200.0, Height: 100.0 };
-            GdipDrawString(self.graphics, &HSTRING::from(text), -1, font, &place, format, brush as _);
-            GdipDeleteBrush(brush as _);
-            GdipDeleteFont(font);
-        }
-    }
-
     fn text(&self, text: &str, [l, t, r, b]: [i32; 4], font: usize, rgb: u32, format: DRAW_TEXT_FORMAT) {
         let mut rect = RECT { left: self.px(l), top: self.px(t), right: self.px(r), bottom: self.px(b) };
         let mut text: Vec<u16> = text.encode_utf16().collect();
@@ -692,6 +737,9 @@ impl Painter<'_> {
             return;
         }
         unsafe {
+            if self.form.glass && font != ICON {
+                return crate::glass::text(self.dc, self.form.fonts[font], &mut text, rect, (rgb, rgb), format | DT_NOPREFIX);
+            }
             SelectObject(self.dc, self.form.fonts[font].into());
             SetTextColor(self.dc, color(rgb));
             DrawTextW(self.dc, &mut text, &mut rect, format | DT_NOPREFIX);
@@ -734,12 +782,14 @@ impl Painter<'_> {
                 let _ = DrawIconEx(self.dc, x, y, icon, size, size, 0, None, DI_NORMAL);
                 let _ = DestroyIcon(icon);
             }
-            // The title font is still selected.
-            let mut c = SIZE::default();
-            let _ = GetTextExtentPoint32W(self.dc, &[b'C' as u16], &mut c);
-            let (x, y) = ((self.px(left) + c.cx) as f32, (self.px(HEADER_HEIGHT) - c.cy) as f32 / 2.0);
-            let (from, to) = (PointF { X: x, Y: y }, PointF { X: x + self.px(34) as f32, Y: y + c.cy as f32 });
-            self.soft_text("rust", (from, to), (0xFFC04D, 0xE8401C));
+            SelectObject(self.dc, self.form.fonts[TITLE].into());
+            let mut wide = [0; 2].map(|_| SIZE::default());
+            let _ = GetTextExtentPoint32W(self.dc, &[b'C' as u16], &mut wide[0]);
+            let mut rust = "rust".encode_utf16().collect::<Vec<_>>();
+            let _ = GetTextExtentPoint32W(self.dc, &rust, &mut wide[1]);
+            let from = self.px(left) + wide[0].cx;
+            let area = RECT { left: from, top: 0, right: from + wide[1].cx + 1, bottom: self.px(HEADER_HEIGHT) };
+            crate::glass::text(self.dc, self.form.fonts[TITLE], &mut rust, area, (0xFFC04D, 0xE8401C), DT_VCENTER | DT_SINGLELINE);
         }
     }
 
@@ -748,8 +798,7 @@ impl Painter<'_> {
     }
 
     fn name(&self, item: Item, name: &str, rgb: u32) {
-        let [l, t, _, b] = self.at.area(item);
-        self.text(name, [LEFT + INSET, t, l - 4, b], PLAIN, rgb, DT_VCENTER | DT_SINGLELINE);
+        self.text(name, self.at.name_area(item), PLAIN, rgb, DT_VCENTER | DT_SINGLELINE);
     }
 
     /// A name and value with a slider under them, and maybe a small note with its color in between.
@@ -757,8 +806,8 @@ impl Painter<'_> {
         let [l, t, r, b] = self.at.area(item);
         let usable = item != MicVolume || draft.config.mic;
         let (rgb, knob_rgb) = if usable { (TEXT, WHITE) } else { (DIM, DIM) };
-        let top = if note.is_some() { t - 42 } else { t - 24 };
-        self.text(name, [l, top, r - 80, top + 20], PLAIN, rgb, DT_LEFT);
+        let name_area @ [_, top, ..] = self.at.name_area(item);
+        self.text(name, name_area, PLAIN, rgb, DT_LEFT);
         self.text(&draft.label(item), [r - 80, top, r, top + 20], PLAIN, rgb, DT_RIGHT);
         if let Some((note, rgb)) = note {
             self.text(note, [l, top + 20, r, top + 38], SMALL, rgb, DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -938,25 +987,87 @@ impl Painter<'_> {
         self.text("Open folder", self.at.area(Folder), PLAIN, rgb, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
+    /// The curve of the logo, next to the page that is open.
+    fn crust(&self, left: i32, top: i32) {
+        let at = |x: f32, y: f32| (self.px(left) as f32 + x * self.form.dpi as f32 / 96.0, self.px(top) as f32 + y * self.form.dpi as f32 / 96.0);
+        let [a, b, c, d] = [(3.6, 1.6), (1.4, 7.0), (1.4, 15.0), (3.6, 20.4)].map(|(x, y)| at(x, y));
+        unsafe {
+            let mut pen = std::ptr::null_mut();
+            GdipCreatePen1(0xFF000000 | ACCENT, 2.6 * self.form.dpi as f32 / 96.0, UnitPixel, &mut pen);
+            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
+            GdipDrawBezier(self.graphics, pen, a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1);
+            GdipDeletePen(pen);
+        }
+    }
+
+    /// The icon of a page, 20 wide and high. It is drawn on a grid of 24.
+    fn icon(&self, page: usize, left: i32, top: i32, rgb: u32) {
+        let scale = 20.0 / 24.0 * self.form.dpi as f32 / 96.0;
+        let (left, top) = (self.px(left) as f32, self.px(top) as f32);
+        unsafe {
+            let (mut pen, mut brush) = (std::ptr::null_mut(), std::ptr::null_mut());
+            GdipCreatePen1(0xFF000000 | rgb, 1.7 * scale, UnitPixel, &mut pen);
+            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipCreateSolidFill(0xFF000000 | rgb, &mut brush);
+            let line = |x1: f32, y1: f32, x2: f32, y2: f32| {
+                GdipDrawLine(self.graphics, pen, left + x1 * scale, top + y1 * scale, left + x2 * scale, top + y2 * scale);
+            };
+            let circle = |x: f32, y: f32, radius: f32| {
+                GdipDrawEllipse(self.graphics, pen, left + (x - radius) * scale, top + (y - radius) * scale, 2.0 * radius * scale, 2.0 * radius * scale);
+            };
+            let square = |x: f32, y: f32, width: f32, height: f32, radius: f32| {
+                let path = crate::popup::rounded(left + x * scale, top + y * scale, width * scale, height * scale, radius * scale);
+                GdipDrawPath(self.graphics, pen, path);
+                GdipDeletePath(path);
+            };
+            match page {
+                RECORDING => {
+                    circle(12.0, 12.0, 8.0);
+                    GdipFillEllipse(self.graphics, brush as _, left + 9.0 * scale, top + 9.0 * scale, 6.0 * scale, 6.0 * scale);
+                }
+                CLIPS => {
+                    square(3.5, 5.5, 17.0, 13.0, 3.2);
+                    let points = [(10.5, 9.7), (14.2, 12.0), (10.5, 14.3)].map(|(x, y)| PointF { X: left + x * scale, Y: top + y * scale });
+                    GdipFillPolygon(self.graphics, brush as _, points.as_ptr(), 3, FillModeAlternate);
+                    GdipDrawPolygon(self.graphics, pen, points.as_ptr(), 3);
+                }
+                SOUND => {
+                    for (x, half) in [(4.5, 1.7), (8.25, 4.5), (12.0, 7.2), (15.75, 3.7), (19.5, 1.7)] {
+                        line(x, 12.0 - half, x, 12.0 + half);
+                    }
+                }
+                HOTKEYS => {
+                    square(4.2, 4.2, 15.6, 15.6, 4.0);
+                    line(9.0, 15.3, 15.0, 15.3);
+                }
+                _ => {
+                    for (x, y) in [(14.5, 8.0), (9.5, 16.0)] {
+                        line(4.0, y, x - 2.5, y);
+                        circle(x, y, 2.5);
+                        line(x + 2.5, y, 20.0, y);
+                    }
+                }
+            }
+            GdipDeleteBrush(brush as _);
+            GdipDeletePen(pen);
+        }
+    }
+
     fn sidebar(&self) {
         self.fill([0, 0, SIDE_WIDTH, self.at.height + 1], SIDE);
         self.fill([SIDE_WIDTH - 1, 0, SIDE_WIDTH, self.at.height + 1], LINE);
         self.title();
-        for (n, (name, icon, _)) in PAGES.iter().enumerate() {
+        for (n, (name, _)) in PAGES.iter().enumerate() {
             let a @ [l, t, r, b] = self.at.area(Page(n));
             let open = self.form.page.get() == n;
             if open {
                 self.round(a, 7, SELECTED, true);
+                self.crust(l + 3, t + 7);
             }
-            if open {
-                unsafe { SelectObject(self.dc, self.form.fonts[ICON].into()) };
-                // The icons are 16 high.
-                let (x, y) = (self.px(l + 12) as f32, self.px((t + b) / 2 - 8) as f32);
-                self.soft_text(icon, (PointF { X: x, Y: y }, PointF { X: x, Y: y + self.px(16) as f32 }), SOFT);
-            } else {
-                self.text(icon, [l + 12, t, l + 32, b], ICON, DIM, DT_VCENTER | DT_SINGLELINE);
-            }
-            self.text(name, [l + 40, t, r, b], PLAIN, if open || self.hover(Page(n)) { WHITE } else { DIM }, DT_VCENTER | DT_SINGLELINE);
+            let rgb = if open || self.hover(Page(n)) { WHITE } else { DIM };
+            self.icon(n, l + 14, t + 8, rgb);
+            self.text(name, [l + 45, t, r, b], PLAIN, rgb, DT_VCENTER | DT_SINGLELINE);
         }
     }
 
@@ -969,14 +1080,33 @@ impl Painter<'_> {
         }
         self.sidebar();
         self.text(PAGES[page].0, [LEFT, 0, LEFT + 200, HEADER_HEIGHT], HEADING, TEXT, DT_VCENTER | DT_SINGLELINE);
-        let (x, rgb) = (self.at.area(Close)[0] + 13, if self.hover(Close) { WHITE } else { DIM });
-        self.lines(&[(x, 23), (x + 10, 33)], rgb);
-        self.lines(&[(x + 10, 23), (x, 33)], rgb);
+        for item in [Minimize, Maximize, Close] {
+            let [l, t, r, b] = self.at.area(item);
+            if self.hover(item) {
+                self.round([l + 2, t + 2, r - 2, b - 2], 6, SELECTED, true);
+            }
+            let (x, rgb) = (l + 13, if self.hover(item) { WHITE } else { DIM });
+            match item {
+                Minimize => self.lines(&[(x, 28), (x + 10, 28)], rgb),
+                Maximize if unsafe { IsZoomed(self.form.window) }.as_bool() => {
+                    self.round([x, 26, x + 7, 33], 2, rgb, false);
+                    self.lines(&[(x + 3, 23), (x + 10, 23), (x + 10, 30)], rgb);
+                }
+                Maximize => self.round([x, 23, x + 10, 33], 2, rgb, false),
+                _ => {
+                    self.lines(&[(x, 23), (x + 10, 33)], rgb);
+                    self.lines(&[(x + 10, 23), (x, 33)], rgb);
+                }
+            }
+        }
         let right = self.at.right();
-        for (name, rows) in PAGES[page].2 {
+        for (name, rows) in PAGES[page].1 {
             let (top, bottom) = (rows[0], rows[rows.len() - 1]);
             self.group_title(name, top);
             self.round([LEFT, top, right, bottom], 8, GROUP, true);
+            if self.form.glass {
+                self.round([LEFT, top, right, bottom], 8, LINE, false);
+            }
             for y in &rows[1..rows.len() - 1] {
                 self.fill([LEFT + INSET, *y, right - INSET, y + 1], LINE);
             }
@@ -1034,6 +1164,30 @@ impl Painter<'_> {
             let [l, t, r, b] = self.at.area(item);
             self.round([l - 3, t - 1, r + 3, b + 1], 6, TEXT, false);
         }
+        if let (Some(item), true) = self.form.resting.get() {
+            self.explain(item);
+        }
+    }
+
+    /// A small box with what a setting does, under its name, or above it when there is no room.
+    fn explain(&self, item: Item) {
+        const PAD: i32 = 10;
+        let Some(text) = about(item) else { return };
+        let [l, t, _, b] = self.at.name_area(item);
+        let mut size = RECT { right: self.px(270), ..Default::default() };
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            SelectObject(self.dc, self.form.fonts[SMALL].into());
+            DrawTextW(self.dc, &mut wide, &mut size, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        }
+        // Rounded up, or the last word may not fit.
+        let [width, height] = [size.right, size.bottom].map(|n| n * 96 / self.form.dpi + 2);
+        let box_height = height + 2 * PAD - 4;
+        let top = if b + 4 + box_height > self.at.height - 4 { t - 4 - box_height } else { b + 4 };
+        let area = [l, top, l + width + 2 * PAD, top + box_height];
+        self.round(area, 7, TRACK, true);
+        self.round([area[0] + 1, area[1] + 1, area[2] - 1, area[3] - 1], 6, SELECTED, true);
+        self.text(text, [l + PAD, top + PAD - 2, l + PAD + width, top + PAD + height], SMALL, TEXT, DT_WORDBREAK);
     }
 
     fn footer(&self) {
@@ -1090,6 +1244,32 @@ impl Form {
         self.items().into_iter().rfind(|(i, [l, t, r, b])| {
             (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
         })
+    }
+
+    /// The setting whose name is there.
+    fn name_at(&self, (x, y): (i32, i32)) -> Option<Item> {
+        let (at, page) = (self.layout(), self.page.get());
+        ITEMS.iter().filter(|(i, p, _)| *p == page && about(*i).is_some()).map(|i| i.0).find(|i| {
+            let [l, t, r, b] = at.name_area(*i);
+            (l..r).contains(&x) && (t..b).contains(&y)
+        })
+    }
+
+    /// Hides the explanation, and shows the one of `item` if the mouse stays there.
+    fn rest_on(&self, item: Option<Item>) {
+        if self.resting.get().0 == item {
+            return;
+        }
+        if self.resting.replace((item, false)).1 {
+            self.redraw();
+        }
+        unsafe {
+            if item.is_some() {
+                SetTimer(Some(self.window), 1, 450, None);
+            } else {
+                let _ = KillTimer(Some(self.window), 1);
+            }
+        }
     }
 
     fn look_for_microphones(&self) {
@@ -1217,12 +1397,28 @@ impl Form {
 
     fn paint(&self) {
         unsafe {
-            let mut info = PAINTSTRUCT::default();
-            let screen = BeginPaint(self.window, &mut info);
+            let mut paint = PAINTSTRUCT::default();
+            let screen = BeginPaint(self.window, &mut paint);
             // Drawn off screen first, so it does not flicker.
             let (width, height) = self.size.get();
             let dc = CreateCompatibleDC(Some(screen));
-            let bitmap = CreateCompatibleBitmap(screen, width, height);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels = std::ptr::null_mut();
+            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut pixels, None, 0) else {
+                let _ = DeleteDC(dc);
+                let _ = EndPaint(self.window, &paint);
+                return;
+            };
             let old = SelectObject(dc, bitmap.into());
             SetBkMode(dc, TRANSPARENT);
             let old_font = SelectObject(dc, self.fonts[0].into());
@@ -1232,13 +1428,34 @@ impl Form {
             GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
             Painter { form: self, at: self.layout(), dc, graphics }.paint();
             GdipDeleteGraphics(graphics);
+            if self.glass {
+                let _ = GdiFlush();
+                let (pictures, radius) = (self.picture_areas(), 7 * self.dpi / 96);
+                let pixels = std::slice::from_raw_parts_mut(pixels as *mut u32, (width * height) as usize);
+                crate::glass::soften(pixels, width as usize, |x, y| pictures.iter().any(|(rows, p)| rows.contains(&y) && (p.left..p.right).contains(&x) && inside(p, radius, x, y)));
+            }
             let _ = BitBlt(screen, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
             SelectObject(dc, old_font);
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(dc);
-            let _ = EndPaint(self.window, &info);
+            let _ = EndPaint(self.window, &paint);
         }
+    }
+
+    /// Where pictures of clips are in pixels, with the rows that are visible. Their dark parts must not let the blur through.
+    fn picture_areas(&self) -> Vec<(std::ops::Range<i32>, RECT)> {
+        if self.page.get() != CLIPS {
+            return Vec::new();
+        }
+        let at = self.layout();
+        let px = |n: i32| n * self.dpi / 96;
+        let cards = (0..self.clips.borrow().len()).map(|n| at.card(n));
+        let areas = cards.map(|[l, t, r, b]| {
+            let bottom = b - CAPTION;
+            (px(t.max(HEADER_HEIGHT))..px(bottom.min(at.bottom())), RECT { left: px(l), top: px(t), right: px(r), bottom: px(bottom) })
+        });
+        areas.filter(|a| !a.0.is_empty()).collect()
     }
 
     /// Mouse position in unscaled units.
@@ -1249,6 +1466,7 @@ impl Form {
 
     fn mouse_down(&self, (x, y): (i32, i32)) {
         self.keyboard.set(false);
+        self.rest_on(None);
         self.listening.set(None);
         let hit = self.hit((x, y));
         self.focus.set(hit.map(|h| h.0));
@@ -1285,6 +1503,7 @@ impl Form {
             }
             self.redraw();
         }
+        self.rest_on(self.name_at((x, y)));
         // Asks for WM_MOUSELEAVE.
         let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.window, dwHoverTime: 0 };
         let _ = unsafe { TrackMouseEvent(&mut track) };
@@ -1321,6 +1540,15 @@ impl Form {
                 self.look_for_copies();
                 self.hover.set(None);
                 self.focus.set(None);
+            }
+            Minimize => {
+                let _ = unsafe { ShowWindow(self.window, SW_MINIMIZE) };
+            }
+            Maximize => {
+                let to = if unsafe { IsZoomed(self.window) }.as_bool() { SW_RESTORE } else { SW_MAXIMIZE };
+                let _ = unsafe { ShowWindow(self.window, to) };
+                // The button moved away from the mouse.
+                self.hover.set(None);
             }
             Close => self.close(),
             // Back to what is saved. The window stays open, like after saving.
@@ -1405,7 +1633,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Resolution | Rate | Bitrate | MicVolume | OwnVolume | MicDevice | Storage))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | GameOnly | Mic | MicFile | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Update | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | GameOnly | Mic | MicFile | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Update | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) => return self.save(),
@@ -1492,11 +1720,11 @@ impl Form {
         self.redraw();
     }
 
-    /// The size to remember, if it changed. Filling the screen is not remembered.
+    /// The size to remember, if it changed. Filling the screen is not remembered, also when it is minimized from there.
     fn new_size(&self, c: &Config) -> Option<(u32, u32)> {
         let at = self.layout();
         let size = (at.width as u32, at.height as u32);
-        (size != c.window_size && !unsafe { IsZoomed(self.window) }.as_bool()).then_some(size)
+        (size != c.window_size && !unsafe { IsZoomed(self.window).as_bool() || IsIconic(self.window).as_bool() }).then_some(size)
     }
 
     fn close(&self) {
@@ -1575,14 +1803,23 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         WM_MOUSEMOVE => f.mouse_move(f.point(lparam)),
         WM_MOUSELEAVE => {
             f.hover.set(None);
+            f.rest_on(None);
             f.redraw();
         }
         WM_MOUSEWHEEL => {
             f.hover.set(None);
             f.scroll_to(f.scroll.get() - (wparam.0 >> 16) as i16 as i32 * 80 / 120);
         }
+        WM_TIMER => {
+            let _ = unsafe { KillTimer(Some(window), 1) };
+            f.resting.set((f.resting.get().0, true));
+            f.redraw();
+        }
         WM_LBUTTONUP | WM_CAPTURECHANGED => f.mouse_up(),
-        WM_KEYDOWN => f.key(VIRTUAL_KEY(wparam.0 as u16)),
+        WM_KEYDOWN => {
+            f.rest_on(None);
+            f.key(VIRTUAL_KEY(wparam.0 as u16))
+        }
         // Alt combinations and F10 arrive here. Alt+F4 still closes the window otherwise.
         WM_SYSKEYDOWN if f.listening.get().is_some() => f.key(VIRTUAL_KEY(wparam.0 as u16)),
         WM_ACTIVATE => {
@@ -1657,6 +1894,35 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_corners_are_cut_off() {
+        let area = RECT { left: 10, top: 10, right: 50, bottom: 40 };
+        for (x, y) in [(10, 10), (49, 10), (10, 39), (49, 39)] {
+            assert!(!inside(&area, 7, x, y));
+        }
+        for (x, y) in [(10, 20), (30, 10), (49, 25), (13, 13), (30, 39)] {
+            assert!(inside(&area, 7, x, y));
+        }
+    }
+
+    #[test]
+    fn every_setting_is_explained_at_its_own_name() {
+        for (width, height) in [MIN, (WIDTH, HEIGHT), (1400, 900)] {
+            let at = Layout { width, height, scroll: 0, footer: false };
+            for page in [RECORDING, SOUND, HOTKEYS, APP] {
+                let items: Vec<_> = ITEMS.iter().filter(|(i, p, _)| *p == page && *i != Update).map(|i| i.0).collect();
+                let areas: Vec<_> = items.iter().flat_map(|i| [at.name_area(*i), at.area(*i)]).collect();
+                assert!(items.iter().all(|i| about(*i).is_some()));
+                for (n, a) in areas.iter().enumerate() {
+                    assert!(a[0] < a[2] && a[1] < a[3], "{:?}", items[n / 2]);
+                    for b in &areas[..n] {
+                        assert!(a[0] >= b[2] || b[0] >= a[2] || a[1] >= b[3] || b[1] >= a[3], "{:?} overlaps", items[n / 2]);
+                    }
+                }
+            }
+        }
+    }
 
     const NORMAL: Layout = Layout { width: WIDTH, height: HEIGHT, scroll: 0, footer: true };
 
@@ -1808,7 +2074,7 @@ mod tests {
                 }
             }
             for (i, page, [l, t, r, b]) in items.iter().filter(|i| i.1 < ALL && i.0 != Folder) {
-                let inside = PAGES[*page].2.iter().any(|(_, rows)| rows.windows(2).any(|w| w[0] < *t && *b < w[1]));
+                let inside = PAGES[*page].1.iter().any(|(_, rows)| rows.windows(2).any(|w| w[0] < *t && *b < w[1]));
                 assert!(inside && *l >= LEFT + INSET && *r <= at.right() - INSET, "{i:?} is not in a row");
             }
             // The last clip can be scrolled into view.

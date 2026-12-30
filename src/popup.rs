@@ -1,19 +1,18 @@
 //! Tells about a new version in the middle of the screen: its number, what changed and a button that opens the settings where it is installed.
 
-use crate::toast::rounded;
 use crate::update::{Release, VERSION};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::{
-    FontStyleRegular, GdipCreateBitmapFromScan0, GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateLineBrush,
+    FillModeAlternate, FontStyleRegular, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromScan0, GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePath,
     GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDisposeImage,
-    GdipDrawString, GdipFillPath, GdipGetImageGraphicsContext, GdipMeasureString, GdipSetSmoothingMode, GdipSetTextRenderingHint,
-    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpGraphics, PointF, RectF, SmoothingModeAntiAlias, TextRenderingHintAntiAlias,
+    GdipDrawString, GdipFillPath, GdipGetImageGraphicsContext, GdipGraphicsClear, GdipMeasureString, GdipSetSmoothingMode, GdipSetTextRenderingHint,
+    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpGraphics, GpPath, PointF, RectF, SmoothingModeAntiAlias, TextRenderingHintAntiAlias,
     UnitPixel, WrapModeTileFlipXY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -22,8 +21,6 @@ const WIDTH: i32 = 420;
 const PAD: i32 = 24;
 const ICON: i32 = 36;
 const BUTTON: (i32, i32) = (104, 34);
-/// Room for the shadow on every side.
-const SHADOW: i32 = 24;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -31,6 +28,19 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 enum Button {
     Later,
     Update,
+}
+
+pub unsafe fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32) -> *mut GpPath {
+    let mut path = std::ptr::null_mut();
+    unsafe {
+        GdipCreatePath(FillModeAlternate, &mut path);
+        let (d, r, b) = (radius * 2.0, x + width, y + height);
+        for (x, y, start) in [(x, y, 180.0), (r - d, y, 270.0), (r - d, b - d, 0.0), (x, b - d, 90.0)] {
+            GdipAddPathArc(path, x, y, d, d, start, 90.0);
+        }
+        GdipClosePathFigure(path);
+    }
+    path
 }
 
 /// Shows it on this thread until the user picks a button.
@@ -59,7 +69,7 @@ unsafe fn run(release: &Release) -> Result<()> {
             ..Default::default()
         });
         // It never takes the keyboard away from what the user is doing.
-        let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let window = CreateWindowExW(style, class, w!("New version of Crust"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
         // Not in clips, like the notifications.
         let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
@@ -67,18 +77,24 @@ unsafe fn run(release: &Release) -> Result<()> {
         let mut gdi_plus = 0;
         let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
         GdiplusStartup(&mut gdi_plus, &input, std::ptr::null_mut());
-        let result = talk(window, release);
+        let result = talk(window, release, crate::glass::enable(window));
         GdiplusShutdown(gdi_plus);
         let _ = DestroyWindow(window);
         result
     }
 }
 
-unsafe fn talk(window: HWND, release: &Release) -> Result<()> {
+unsafe fn talk(window: HWND, release: &Release, glass: bool) -> Result<()> {
     unsafe {
         let dpi = GetDpiForSystem() as i32;
         let mut hover = None;
-        let mut buttons = present(window, dpi, release, hover)?;
+        let mut buttons = present(window, dpi, release, hover, glass)?;
+        let mut size = RECT::default();
+        GetWindowRect(window, &mut size)?;
+        let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - size.right + size.left) / 2, (GetSystemMetrics(SM_CYSCREEN) - size.bottom + size.top) / 2);
+        SetWindowPos(window, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+        // Where the mouse holds it while it is dragged.
+        let mut held = None;
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         SetTimer(Some(window), 1, 3000, None);
         let mut message = MSG::default();
@@ -86,7 +102,26 @@ unsafe fn talk(window: HWND, release: &Release) -> Result<()> {
             let (x, y) = (message.lParam.0 as i16 as i32, (message.lParam.0 >> 16) as i16 as i32);
             let under = buttons.iter().find(|(_, r)| PtInRect(r, POINT { x, y }).as_bool()).map(|b| b.0);
             let new_hover = match message.message {
+                WM_LBUTTONDOWN if under.is_none() => {
+                    held = Some((x, y));
+                    SetCapture(window);
+                    None
+                }
+                WM_MOUSEMOVE if held.is_some() && message.wParam.0 & 1 != 0 => {
+                    let (from_x, from_y) = held.unwrap_or_default();
+                    let mut now = RECT::default();
+                    GetWindowRect(window, &mut now)?;
+                    SetWindowPos(window, None, now.left + x - from_x, now.top + y - from_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+                    None
+                }
+                // Dropping it on a place where a button was is not a click.
+                WM_LBUTTONUP if held.is_some() => {
+                    held = None;
+                    let _ = ReleaseCapture();
+                    under
+                }
                 WM_MOUSEMOVE => {
+                    held = None;
                     let mut leave = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
                     let _ = TrackMouseEvent(&mut leave);
                     under
@@ -100,6 +135,11 @@ unsafe fn talk(window: HWND, release: &Release) -> Result<()> {
                     }
                     return Ok(());
                 }
+                WM_PAINT => {
+                    let _ = ValidateRect(Some(window), None);
+                    present(window, dpi, release, hover, glass)?;
+                    continue;
+                }
                 _ => {
                     DispatchMessageW(&message);
                     continue;
@@ -107,22 +147,23 @@ unsafe fn talk(window: HWND, release: &Release) -> Result<()> {
             };
             if new_hover != hover {
                 hover = new_hover;
-                buttons = present(window, dpi, release, hover)?;
+                buttons = present(window, dpi, release, hover, glass)?;
             }
         }
         Ok(())
     }
 }
 
-/// Draws it and puts it in the middle of the screen. Returns where the buttons are.
-unsafe fn present(window: HWND, dpi: i32, release: &Release, hover: Option<Button>) -> Result<[(Button, RECT); 2]> {
+/// Draws it where it is now. Returns where the buttons are.
+unsafe fn present(window: HWND, dpi: i32, release: &Release, hover: Option<Button>, glass: bool) -> Result<[(Button, RECT); 2]> {
     unsafe {
         let dc = CreateCompatibleDC(None);
-        let result = draw(dc, dpi, release, hover).and_then(|(bitmap, size, buttons)| {
+        let result = draw(dc, dpi, release, hover, glass).and_then(|(bitmap, size, buttons)| {
             let old = SelectObject(dc, bitmap.into());
-            let to = POINT { x: (GetSystemMetrics(SM_CXSCREEN) - size.cx) / 2, y: (GetSystemMetrics(SM_CYSCREEN) - size.cy) / 2 };
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-            let shown = UpdateLayeredWindow(window, None, Some(&to), Some(&size), Some(dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
+            let shown = SetWindowPos(window, None, 0, 0, size.cx, size.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let screen = GetDC(Some(window));
+            let _ = BitBlt(screen, 0, 0, size.cx, size.cy, Some(dc), 0, 0, SRCCOPY);
+            ReleaseDC(Some(window), screen);
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
             shown.map(|()| buttons)
@@ -171,12 +212,11 @@ unsafe fn fill(graphics: *mut GpGraphics, [x, y, w, h]: [f32; 4], round: f32, (f
     }
 }
 
-unsafe fn draw(dc: HDC, dpi: i32, release: &Release, hover: Option<Button>) -> Result<(HBITMAP, SIZE, [(Button, RECT); 2])> {
+unsafe fn draw(dc: HDC, dpi: i32, release: &Release, hover: Option<Button>, glass: bool) -> Result<(HBITMAP, SIZE, [(Button, RECT); 2])> {
     unsafe {
         let px = |n: i32| (n * dpi / 96) as f32;
-        let edge = px(SHADOW);
-        let (left, inner) = (edge + px(PAD), px(WIDTH - 2 * PAD));
-        let (list_top, dot) = (edge + px(112), px(16));
+        let (left, inner) = (px(PAD), px(WIDTH - 2 * PAD));
+        let (list_top, dot) = (px(112), px(16));
 
         // The list decides the height.
         let mut graphics = std::ptr::null_mut();
@@ -184,9 +224,9 @@ unsafe fn draw(dc: HDC, dpi: i32, release: &Release, hover: Option<Button>) -> R
         let measure = Text { graphics, dpi };
         let heights: Vec<f32> = release.changes.iter().map(|c| measure.put(c, 14, false, 0, 0.0, 0.0, inner - dot).1 + px(6)).collect();
         GdipDeleteGraphics(graphics);
-        let (width, height) = (px(WIDTH), list_top - edge + heights.iter().sum::<f32>() + px(14 + BUTTON.1 + PAD));
+        let (width, height) = (px(WIDTH), list_top + heights.iter().sum::<f32>() + px(14 + BUTTON.1 + PAD));
 
-        let size = SIZE { cx: (width + 2.0 * edge).ceil() as i32, cy: (height + 2.0 * edge).ceil() as i32 };
+        let size = SIZE { cx: width.ceil() as i32, cy: height.ceil() as i32 };
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -207,22 +247,16 @@ unsafe fn draw(dc: HDC, dpi: i32, release: &Release, hover: Option<Button>) -> R
         GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
         GdipSetTextRenderingHint(graphics, TextRenderingHintAntiAlias);
 
-        // The same look as the notifications: a soft shadow, a dark card and a fine edge.
-        let layers = edge - px(5);
-        for grow in (1..=layers as i32).map(|n| (n * n) as f32 / layers) {
-            let area = [edge - grow, edge - grow + px(5), width + 2.0 * grow, height + 2.0 * grow];
-            fill(graphics, area, px(14) + grow, (0x05000000, 0x05000000), false);
-        }
-        fill(graphics, [edge, edge, width, height], px(14), (0xFF2B2B2F, 0xFF1E1E21), false);
-        fill(graphics, [edge + 1.0, edge + 1.0, width - 2.0, height - 2.0], px(14) - 1.0, (0xFF19191C, 0xFF111113), false);
+        // Windows makes the corners round.
+        GdipGraphicsClear(graphics, 0xFF111113);
 
         let text = Text { graphics, dpi };
         let beside = left + px(ICON + 14);
-        text.put(&format!("Crust {} is here", release.version), 18, true, 0xFFFFFFFF, beside, edge + px(PAD - 5), inner);
-        text.put(&format!("You have {VERSION}"), 13, false, 0xFF8E8E94, beside, edge + px(PAD + 20), inner);
+        text.put(&format!("Crust {} is here", release.version), 18, true, 0xFFFFFFFF, beside, px(PAD - 5), inner);
+        text.put(&format!("You have {VERSION}"), 13, false, 0xFFB4B4BA, beside, px(PAD + 20), inner);
         let mut y = list_top;
         if !release.changes.is_empty() {
-            text.put("What's new", 13, true, 0xFF8E8E94, left - px(2), edge + px(84), inner);
+            text.put("What's new", 13, true, 0xFFB4B4BA, left - px(2), px(84), inner);
         }
         for (change, height) in release.changes.iter().zip(&heights) {
             fill(graphics, [left + px(2), y + px(8), px(5), px(5)], px(5) / 2.0, (0xFFF0702C, 0xFFF0702C), false);
@@ -230,9 +264,9 @@ unsafe fn draw(dc: HDC, dpi: i32, release: &Release, hover: Option<Button>) -> R
             y += height;
         }
 
-        let top = edge + height - px(PAD + BUTTON.1);
+        let top = height - px(PAD + BUTTON.1);
         let (w, h) = (px(BUTTON.0), px(BUTTON.1));
-        let right = edge + width - px(PAD);
+        let right = width - px(PAD);
         let areas = [(Button::Later, right - 2.0 * w - px(10)), (Button::Update, right - w)];
         for (button, x) in areas {
             let over = hover == Some(button);
@@ -247,11 +281,15 @@ unsafe fn draw(dc: HDC, dpi: i32, release: &Release, hover: Option<Button>) -> R
         GdipDeleteGraphics(graphics);
         GdipDisposeImage(image as _);
 
-        if let Ok(icon) = crate::load_icon(1, px(ICON) as i32) {
+        if let Ok(icon) = crate::load_icon(5, px(ICON) as i32) {
             let old = SelectObject(dc, bitmap.into());
-            let _ = DrawIconEx(dc, left as i32, (edge + px(PAD - 2)) as i32, icon, px(ICON) as i32, px(ICON) as i32, 0, None, DI_NORMAL);
+            let _ = DrawIconEx(dc, left as i32, (px(PAD - 2)) as i32, icon, px(ICON) as i32, px(ICON) as i32, 0, None, DI_NORMAL);
             SelectObject(dc, old);
             let _ = DestroyIcon(icon);
+        }
+        if glass {
+            let _ = GdiFlush();
+            crate::glass::soften(std::slice::from_raw_parts_mut(pixels as *mut u32, (size.cx * size.cy) as usize), size.cx as usize, |_, _| false);
         }
         let place = |x: f32| RECT { left: x as i32, top: top as i32, right: (x + w) as i32, bottom: (top + h) as i32 };
         Ok((bitmap, size, areas.map(|(b, x)| (b, place(x)))))

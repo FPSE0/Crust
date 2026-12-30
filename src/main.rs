@@ -6,6 +6,7 @@ mod config;
 mod drive;
 mod encoder;
 mod game;
+mod glass;
 mod mp4;
 mod nvidia;
 mod popup;
@@ -21,10 +22,11 @@ use buffer::{Buffer, Shared};
 use config::Config;
 use game::Game;
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
+use toast::Look;
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
@@ -32,7 +34,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext};
@@ -88,11 +90,23 @@ fn app_folder() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Into::into)).unwrap_or_default()
 }
 
-/// Appends to log.txt next to the app. Started fresh on every launch.
+/// Appends to log.txt next to the app, with the time.
 pub fn log(text: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(app_folder().join("log.txt")) {
-        let _ = writeln!(f, "{text}");
+        let t = unsafe { GetLocalTime() };
+        let _ = writeln!(f, "{}-{:02}-{:02} {:02}:{:02}:{:02}  {text}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    }
+}
+
+/// Keeps the newest lines of a log that got long: enough for about 6 hours of playing.
+fn trim_log(file: &Path) {
+    const MOST: usize = 128 * 1024;
+    let Ok(text) = std::fs::read(file) else { return };
+    if text.len() > MOST {
+        let rest = &text[text.len() - MOST / 2..];
+        let line = rest.iter().position(|b| *b == b'\n').map_or(0, |n| n + 1);
+        let _ = std::fs::write(file, &rest[line..]);
     }
 }
 
@@ -182,7 +196,7 @@ impl App {
     fn saving(&self, text: &'static str) {
         let volume = self.config.own_volume;
         std::thread::spawn(move || sound::play(sound::SAVED, volume));
-        toast::show(text, ICON_ON, None);
+        toast::show(text, Look::On, None);
     }
 
     fn save_replay(&mut self) {
@@ -287,7 +301,7 @@ impl App {
             std::thread::spawn(move || sound::play(sound::PROBLEM, volume));
         }
         let clip = n.ok.then(|| n.text.lines().next().unwrap_or_default().into());
-        toast::show(n.title, ICON_ON, clip);
+        toast::show(n.title, if n.ok { Look::On } else { Look::Problem }, clip);
         // Windows keeps its own notification, so a problem can be read after the game.
         self.tray(NIM_MODIFY, (!n.ok).then_some(&n));
     }
@@ -740,17 +754,18 @@ fn start() -> std::result::Result<(), String> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         single
     };
-    let _ = std::fs::remove_file(app_folder().join("log.txt"));
+    trim_log(&app_folder().join("log.txt"));
+    log(&format!("Crust {} is {}", env!("CARGO_PKG_VERSION"), if on { "on" } else { "off" }));
     // Opened by the user, not turned on or off by the process before this one, which tells it by itself.
     let updated = arguments.get(2).is_some_and(|a| a == "updated");
     let mut opened = arguments.is_empty() || updated;
     // Windows starts it with only "off". Turning it on or off gives two arguments.
     FRESH.store(arguments.len() < 2, Ordering::Relaxed);
     if updated {
-        toast::show("Crust is updated", if on { ICON_ON } else { ICON_OFF }, None);
+        toast::show("Crust is updated", if on { Look::On } else { Look::Off }, None);
         std::thread::spawn(update::clean_up);
     } else if opened {
-        toast::show("Crust is on", ICON_ON, None);
+        toast::show("Crust is on", Look::On, None);
     }
     loop {
         run(on, std::mem::take(&mut opened), skip)?;
@@ -769,7 +784,7 @@ fn start() -> std::result::Result<(), String> {
                 });
             }
             start_again(&[if on { "off" } else { "on" }, &SKIP.get().to_string()])?;
-            let toast = if on { toast::show("Crust is off", ICON_OFF, None) } else { toast::show("Crust is on", ICON_ON, None) };
+            let toast = if on { toast::show("Crust is off", Look::Off, None) } else { toast::show("Crust is on", Look::On, None) };
             let volume = config::load(&app_folder().join("config.txt"), false).map_or(100, |c| c.own_volume);
             sound::play(if on { sound::OFF } else { sound::ON }, volume);
             let _ = toast.join();
@@ -786,5 +801,23 @@ fn main() {
         log(&e);
         let text = HSTRING::from(e);
         unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Crust"), MB_ICONERROR) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_log_keeps_its_newest_lines() {
+        let file = std::env::temp_dir().join(format!("crust-log-{}.txt", std::process::id()));
+        std::fs::write(&file, "short\n").unwrap();
+        trim_log(&file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "short\n");
+        std::fs::write(&file, (0..20_000).map(|n| format!("line {n}\n")).collect::<String>()).unwrap();
+        trim_log(&file);
+        let left = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(left.len() <= 64 * 1024 && left.starts_with("line ") && left.ends_with("line 19999\n"));
     }
 }

@@ -9,10 +9,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, NORMAL_PRIORITY_CLASS, SetPriorityClass, SetThreadPriority,
-    THREAD_PRIORITY_NORMAL,
-};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{Error, GUID, Interface, Result};
 
@@ -163,8 +160,6 @@ impl Encoder {
             transform.SetInputType(0, &nv12, 0)?;
 
             let kind = if chip {
-                // The driver feeds the chip from its own threads. On a full CPU they came too late and frames were lost.
-                let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
                 // Hands out textures the encoder has finished with, so none is overwritten in use.
                 let mut raw = std::ptr::null_mut();
                 MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
@@ -178,7 +173,6 @@ impl Encoder {
                 Kind::Chip { events: transform.cast()?, textures, wanted: 0 }
             } else {
                 // Encoding takes real CPU time here, so this thread must not outrank the game.
-                let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                 Kind::Cpu(Cpu::new(device, &transform, width, height)?)
             };
@@ -187,6 +181,11 @@ impl Encoder {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Encoder { activate: activate.clone(), transform, kind, frame_time: SECOND / fps as i64, hevc, bitrate })
         }
+    }
+
+    /// Whether a chip does the work, and not the CPU.
+    pub fn is_chip(&self) -> bool {
+        matches!(self.kind, Kind::Chip { .. })
     }
 
     /// Hands over every finished frame, without waiting for more.
