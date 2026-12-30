@@ -13,21 +13,20 @@ Press a key and the last minute of your game is saved. One small file, no accoun
 
 Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language it is written in. We shortened it to **Crust**.
 
-<p align="center"><img src="docs/settings-recording.png" alt="The Recording page of the settings"></p>
-
-<div align="center">
-
-| Clips | Sound |
-|:---:|:---:|
-| ![The Clips page](docs/settings-clips.png) | ![The Sound page](docs/settings-sound.png) |
-
-| Hotkeys | App |
-|:---:|:---:|
-| ![The Hotkeys page](docs/settings-hotkeys.png) | ![The App page](docs/settings-app.png) |
-
-</div>
-
-<p align="center"><img src="docs/settings-help.png" alt="The Help page of the settings"></p>
+<table align="center">
+  <tr>
+    <td width="50%" align="center"><b>Recording</b><br><br><img src="docs/settings-recording.png" alt="The Recording page of the settings"></td>
+    <td width="50%" align="center"><b>Clips</b><br><br><img src="docs/settings-clips.png" alt="The Clips page of the settings"></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><b>Sound</b><br><br><img src="docs/settings-sound.png" alt="The Sound page of the settings"></td>
+    <td width="50%" align="center"><b>Hotkeys</b><br><br><img src="docs/settings-hotkeys.png" alt="The Hotkeys page of the settings"></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><b>App</b><br><br><img src="docs/settings-app.png" alt="The App page of the settings"></td>
+    <td width="50%" align="center"><b>Help</b><br><br><img src="docs/settings-help.png" alt="The Help page of the settings"></td>
+  </tr>
+</table>
 
 ## Download
 
