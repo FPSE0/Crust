@@ -8,7 +8,7 @@ Press a key and the last minute of your game is saved. One small file, no accoun
 
 **Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
 
-- **About 117x less RAM than NVIDIA's instant replay when both are turned off** (1.3 MB against 152 MB, on our PC)
+- **About 106x less RAM than NVIDIA's instant replay when both are turned off** (1.44 MB against 152 MB, measured on our PC on different days)
 - **About 7x lighter on average** than NVIDIA, Medal and Outplayed, RAM and CPU together (a rough number, about 1.8x against NVIDIA alone)
 
 Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language it is written in. We shortened it to **Crust**.
