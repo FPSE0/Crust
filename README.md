@@ -6,7 +6,19 @@
 
 <p align="center"><a href="https://github.com/kleo6647/Crust/releases/latest/download/Crust.exe"><img src="docs/download.svg" width="280" alt="Download Crust.exe for Windows"></a></p>
 
-<p align="center"><a href="#download">How to start</a> &nbsp;·&nbsp; <a href="https://github.com/kleo6647/Crust/releases">Older versions</a></p>
+<p align="center"><a href="#download">How to start</a></p>
+
+<details align="center">
+<summary>Older versions</summary>
+<br>
+<table align="center">
+  <tr><th>Version</th><th>Date</th><th>Download</th></tr>
+  <tr><td>1.0.3 (newest)</td><td>Dec 30, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.3/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.2</td><td>Dec 28, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.2/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.1</td><td>Dec 28, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.1/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.0</td><td>Dec 28, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.0/Crust-1.0.0.zip">Crust-1.0.0.zip</a></td></tr>
+</table>
+</details>
 
 <br>
 
