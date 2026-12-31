@@ -3,7 +3,9 @@
 You need [Rust](https://rustup.rs). No Visual Studio, Windows SDK or MinGW.
 
 ```
-rustup target add x86_64-pc-windows-gnullvm
+rustup toolchain install stable-x86_64-pc-windows-gnu --target x86_64-pc-windows-gnullvm
+rustup default stable-x86_64-pc-windows-gnu
+rustup component add rust-mingw --target x86_64-pc-windows-gnullvm
 cargo build --release
 ```
 
