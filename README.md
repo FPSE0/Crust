@@ -1,14 +1,16 @@
 <p align="center"><img src="icon/logo.png" width="96" alt="Crust logo"></p>
 
-<h1 align="center">Crust</h1>
+<h3 align="center">Crust</h3>
 
-A very light instant replay and gameplay recorder for Windows, written in Rust.
+<p align="center">A very light instant replay and gameplay recorder for Windows, written in Rust.<br>Press a key and the last minute of your game is saved.</p>
 
 <p align="center"><a href="https://github.com/kleo6647/Crust/releases/latest/download/Crust.exe"><img src="docs/download.svg" width="280" alt="Download Crust.exe for Windows"></a></p>
 
-<p align="center">Free, 1 MB, nothing to install. <a href="#download">How to start it</a></p>
+<p align="center"><a href="#download">How to start</a> &nbsp;·&nbsp; <a href="https://github.com/kleo6647/Crust/releases">Older versions</a></p>
 
-Press a key and the last minute of your game is saved. One small file, no account, no ads, no watermark, and it only goes online to look for a new version.
+<br>
+
+One small file, no account, no ads, no watermark, and it only goes online to look for a new version.
 
 **Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
 
@@ -40,7 +42,7 @@ Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language
 
 Windows may say "Windows protected your PC", because Crust is new and not signed. If you trust it, click **More info**, then **Run anyway**. You can also read the code here and [build it yourself](BUILDING.md).
 
-Prefer a zip? It is in the [latest release](../../releases/latest).
+Prefer a zip, or an older version? They are all on the [releases page](../../releases).
 
 **Updating:** Crust asks GitHub if there is a new version when it starts and once a day, never during a game. When there is one, a small window shows what is new. Click *Update now*, or open the settings, go to *App* and click *Check for updates*. Nothing is downloaded before you click *Update*. Version 1.0.0 does not have that yet, so replace its `Crust.exe` with the new one. Your settings and clips stay.
 
