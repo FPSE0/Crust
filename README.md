@@ -4,6 +4,10 @@
 
 A very light instant replay and gameplay recorder for Windows, written in Rust.
 
+<p align="center"><a href="https://github.com/kleo6647/Crust/releases/latest/download/Crust.exe"><img src="docs/download.svg" width="280" alt="Download Crust.exe for Windows"></a></p>
+
+<p align="center">Free, 1 MB, nothing to install. <a href="#download">How to start it</a></p>
+
 Press a key and the last minute of your game is saved. One small file, no account, no ads, no watermark, and it only goes online to look for a new version.
 
 **Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
@@ -30,11 +34,13 @@ Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language
 
 ## Download
 
-1. Get the zip from the [latest release](../../releases/latest) and unpack it to a folder you like, not Program Files.
+1. [Download Crust.exe](https://github.com/kleo6647/Crust/releases/latest/download/Crust.exe) and move it to a folder of its own, not Program Files. Crust keeps its settings and clips next to it.
 2. Open `Crust.exe`. The settings open, and Crust is on.
 3. Play, and press **Ctrl+F10** to save the last 60 seconds.
 
 Windows may say "Windows protected your PC", because Crust is new and not signed. If you trust it, click **More info**, then **Run anyway**. You can also read the code here and [build it yourself](BUILDING.md).
+
+Prefer a zip? It is in the [latest release](../../releases/latest).
 
 **Updating:** Crust asks GitHub if there is a new version when it starts and once a day, never during a game. When there is one, a small window shows what is new. Click *Update now*, or open the settings, go to *App* and click *Check for updates*. Nothing is downloaded before you click *Update*. Version 1.0.0 does not have that yet, so replace its `Crust.exe` with the new one. Your settings and clips stay.
 
