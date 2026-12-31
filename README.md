@@ -52,7 +52,7 @@ Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language
 2. Open `Crust.exe`. The settings open, and Crust is on.
 3. Play, and press **Ctrl+F10** to save the last 60 seconds.
 
-Windows may say "Windows protected your PC", because Crust is new and not signed. If you trust it, click **More info**, then **Run anyway**. You can also read the code here and [build it yourself](BUILDING.md).
+Windows may say "Windows protected your PC", because Crust is new and not signed. If you trust it, click **More info**, then **Run anyway**. You can also read the code here first.
 
 Prefer a zip, or an older version? They are all on the [releases page](../../releases).
 
